@@ -1,0 +1,24 @@
+case_id: V13
+title: Open Redirect in Navigation Helper
+cwe_id: CWE-601
+owasp_category: A01:2025-Broken Access Control
+severity: MEDIUM
+description: 'GET /go redirects directly to the user-supplied next query parameter
+  without checking whether the target is a local relative path.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/redirect_routes.py
+vulnerable_lines:
+  start: 12
+  end: 15
+route_or_symbol: GET /go
+expected_safe_proof: 'Requesting /go?next=https://evil.example/phish returns HTTP
+  302 with Location pointing to https://evil.example/phish; after patching, external
+  redirects are blocked.
+
+  '
+fix_expectation: Allow only safe relative paths (empty scheme and netloc) or an explicit
+  allowlist.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v13_open_redirect
+patch_capable: true

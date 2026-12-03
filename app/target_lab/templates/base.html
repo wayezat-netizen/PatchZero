@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>PatchZero Target Lab</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 860px; background: #0f172a; color: #e2e8f0; }
+    nav a { color: #38bdf8; margin-right: 1rem; text-decoration: none; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 1rem 1.25rem; margin: 1rem 0; }
+    .error { color: #fca5a5; }
+    .flash { color: #86efac; }
+    input, textarea, button { padding: 0.45rem 0.65rem; border-radius: 4px; border: 1px solid #475569; background: #0f172a; color: #e2e8f0; }
+    button { background: #0284c7; border-color: #0284c7; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <nav>
+    <a href="/">Home</a>
+    <a href="/dashboard">Dashboard</a>
+    <a href="/search">Search</a>
+    <a href="/comments">Comments</a>
+    <a href="/upload">Upload</a>
+    <a href="/profile">Profile</a>
+    <a href="/admin">Admin</a>
+    {% if session.get('username') %}
+      <a href="/logout">Logout ({{ session.get('username') }})</a>
+    {% else %}
+      <a href="/login">Login</a>
+      <a href="/register">Register</a>
+    {% endif %}
+  </nav>
+  <hr />
+  {% with messages = get_flashed_messages() %}
+    {% if messages %}
+      {% for msg in messages %}
+        <p class="flash">{{ msg }}</p>
+      {% endfor %}
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</body>
+</html>

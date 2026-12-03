@@ -1,0 +1,7 @@
+# V18 (CWE-1104): Controlled vulnerable dependency manifest for SCA benchmark.
+# DO NOT install this file into the PatchZero runtime environment.
+# It exists solely as an isolated static-analysis benchmark artifact.
+Flask==2.0.1
+Jinja2==2.11.3
+urllib3==1.26.4
+Werkzeug==2.0.1

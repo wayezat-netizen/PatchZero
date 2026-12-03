@@ -1,0 +1,24 @@
+case_id: V12
+title: OS Command Injection in Checksum Tool
+cwe_id: CWE-78
+owasp_category: A05:2025-Injection
+severity: CRITICAL
+description: 'GET /tools/checksum passes user-supplied filename into subprocess.run(...,
+  shell=True) via string formatting, allowing shell metacharacter command chaining.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/tools_routes.py
+vulnerable_lines:
+  start: 23
+  end: 30
+route_or_symbol: GET /tools/checksum
+expected_safe_proof: 'Requesting /tools/checksum?filename=welcome.txt+%26%26+echo+PATCHZERO_CMD_MARKER
+  outputs PATCHZERO_CMD_MARKER in diag_output; after patching to disallow shell=True
+  and validate filenames, command chaining does not execute.
+
+  '
+fix_expectation: Avoid shell=True, validate filename against an allowlist, and pass
+  argument lists.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v12_command_injection_checksum
+patch_capable: true

@@ -1,0 +1,23 @@
+case_id: V03
+title: Reflected XSS in Catalog Search
+cwe_id: CWE-79
+owasp_category: A05:2025-Injection
+severity: HIGH
+description: 'Search query parameter q on GET /search is rendered with Jinja2 | safe,
+  reflecting raw HTML and script tags without output encoding.
+
+  '
+vulnerable_file: app/target_lab/templates/search.html
+vulnerable_lines:
+  start: 9
+  end: 11
+route_or_symbol: GET /search
+expected_safe_proof: 'Requesting /search?q=<script>alert(''v03'')</script> returns
+  the raw unescaped script tag in the HTML response body; after patching, output is
+  HTML-escaped.
+
+  '
+fix_expectation: Remove the Jinja2 | safe filter so auto-escaping encodes HTML metacharacters.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v03_reflected_xss_search
+patch_capable: true

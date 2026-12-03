@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>Catalog Search</h2>
+  <form method="get" action="/search">
+    <input name="q" value="{{ query }}" placeholder="Search items..." />
+    <button type="submit">Search</button>
+  </form>
+  {% if query %}
+    <p id="search-summary">Showing results for: {{ query | safe }}</p>
+  {% endif %}
+  <ul>
+    {% for item in items %}
+      <li><strong>{{ item['title'] }}</strong> [{{ item['category'] }}]: {{ item['description'] }}</li>
+    {% else %}
+      <li>No matching items found.</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endblock %}

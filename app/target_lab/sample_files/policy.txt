@@ -1,0 +1,1 @@
+PatchZero Lab Policy: Run dynamic checks only against approved local lab targets.

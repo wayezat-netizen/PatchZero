@@ -1,0 +1,23 @@
+case_id: V06
+title: Path Traversal in File Download
+cwe_id: CWE-22
+owasp_category: A01:2025-Broken Access Control
+severity: HIGH
+description: 'GET /download joins the user-controlled file parameter directly onto
+  the sample directory without canonical path containment checks.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/file_routes.py
+vulnerable_lines:
+  start: 22
+  end: 27
+route_or_symbol: GET /download
+expected_safe_proof: 'Requesting /download?file=../secret_lab_note.txt reads the lab
+  sentinel file outside sample_files/; after patching, traversal requests return 400/403/404
+  while /download?file=welcome.txt continues to return 200.
+
+  '
+fix_expectation: Resolve Path(base_dir) and Path(target) and verify target.is_relative_to(base).
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v06_path_traversal_download
+patch_capable: true

@@ -1,0 +1,24 @@
+case_id: V17
+title: Sensitive Password Data Written to Logs
+cwe_id: CWE-532
+owasp_category: A09:2025-Security Logging and Alerting Failures
+severity: MEDIUM
+description: 'POST /api/auth-audit records the user''s plaintext password into the
+  audit log file and Python logger.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/logging_routes.py
+vulnerable_lines:
+  start: 22
+  end: 29
+route_or_symbol: POST /api/auth-audit (record_auth_audit)
+expected_safe_proof: 'Posting a test secret to /api/auth-audit writes the plaintext
+  secret into lab_audit.log; after patching, sensitive fields are redacted before
+  logging.
+
+  '
+fix_expectation: Redact passwords and tokens (e.g., password=[REDACTED]) before writing
+  logs.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v17_sensitive_data_in_logs
+patch_capable: true

@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h1>PatchZero Target Lab Portal</h1>
+  <p>Intentionally vulnerable local Flask/SQLite benchmark application for PatchZero security evaluation.</p>
+  {% if username %}
+    <p>Signed in as <strong>{{ username }}</strong>. Visit your <a href="/dashboard">Dashboard</a>.</p>
+  {% else %}
+    <p>Please <a href="/login">Login</a> or <a href="/register">Register</a> to access user features.</p>
+  {% endif %}
+</div>
+{% endblock %}

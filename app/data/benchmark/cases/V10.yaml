@@ -1,0 +1,24 @@
+case_id: V10
+title: Verbose Debug Traceback Exposure
+cwe_id: CWE-209
+owasp_category: A02:2025-Security Misconfiguration
+severity: MEDIUM
+description: 'GET /item-lookup catches exceptions and returns full Python tracebacks
+  and raw exception details in the HTTP 500 JSON payload.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/error_routes.py
+vulnerable_lines:
+  start: 31
+  end: 42
+route_or_symbol: GET /item-lookup
+expected_safe_proof: 'Requesting /item-lookup?id=not_an_int returns HTTP 500 containing
+  Python traceback strings; after patching, a generic error JSON is returned without
+  traceback.
+
+  '
+fix_expectation: Log stack traces server-side and return a generic error payload to
+  clients.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v10_verbose_error_traceback
+patch_capable: true

@@ -1,0 +1,23 @@
+case_id: V02
+title: Broken Authentication on Admin Routes
+cwe_id: CWE-287
+owasp_category: A07:2025-Authentication Failures
+severity: CRITICAL
+description: 'Admin endpoints (/admin and /admin/users) serve privileged user listings
+  without verifying an authenticated session or admin role.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/admin_routes.py
+vulnerable_lines:
+  start: 12
+  end: 39
+route_or_symbol: GET /admin, GET /admin/users
+expected_safe_proof: 'Unauthenticated GET /admin/users returns HTTP 200 with user
+  records in vulnerable state; after patching, unauthenticated requests return 401/302,
+  non-admin users return 403, and authenticated admin still receives 200.
+
+  '
+fix_expectation: Enforce session authentication and server-side role == 'admin' authorization.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v02_broken_auth_admin_route
+patch_capable: true

@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  {% if note %}
+    <h2>{{ note['title'] }}</h2>
+    <p>{{ note['content'] }}</p>
+  {% else %}
+    <h2>Note Not Found</h2>
+  {% endif %}
+</div>
+{% endblock %}

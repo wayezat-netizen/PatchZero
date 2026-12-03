@@ -1,0 +1,23 @@
+case_id: V15
+title: Missing HTTP Security Headers
+cwe_id: CWE-693
+owasp_category: A02:2025-Security Misconfiguration
+severity: LOW
+description: 'Lab responses omit defensive HTTP headers such as X-Content-Type-Options,
+  X-Frame-Options, Content-Security-Policy, and Referrer-Policy.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/headers_middleware.py
+vulnerable_lines:
+  start: 11
+  end: 15
+route_or_symbol: register_security_headers
+expected_safe_proof: 'GET / omits X-Content-Type-Options and X-Frame-Options headers;
+  after patching, defensive headers are present on responses.
+
+  '
+fix_expectation: Set X-Content-Type-Options, X-Frame-Options, CSP, and Referrer-Policy
+  in after_request.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v15_missing_security_headers
+patch_capable: true

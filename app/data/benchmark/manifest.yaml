@@ -1,0 +1,394 @@
+version: "1.0"
+benchmark_name: "patchzero-flask-sqlite-lab"
+target_app: "app/target_lab/app.py"
+reset_command: "python -m app.target_lab.reset"
+regression_suite: "app/tests/regression/test_normal_features.py"
+security_suite: "app/tests/security/test_lab_vulnerabilities.py"
+total_cases: 18
+
+cases:
+  - case_id: "V01"
+    title: "SQL Injection in Login Query"
+    cwe_id: "CWE-89"
+    owasp_category: "A05:2025-Injection"
+    severity: "CRITICAL"
+    description: >
+      User-supplied username in POST /login is interpolated directly into a raw
+      SQLite SELECT statement, allowing authentication bypass with SQL comment syntax.
+    vulnerable_file: "app/target_lab/vulnerable_routes/auth_routes.py"
+    vulnerable_lines:
+      start: 71
+      end: 76
+    route_or_symbol: "POST /login"
+    expected_safe_proof: >
+      Submitting username="admin' -- " with an arbitrary password returns a 302
+      redirect to /dashboard as admin in vulnerable state; after patching, it must
+      return 401 Unauthorized while valid alice/alice123 login continues to pass.
+    fix_expectation: "Use parameterized SQLite query placeholders (?) for username and password_hash."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v01_sql_injection_login"
+    patch_capable: true
+
+  - case_id: "V02"
+    title: "Broken Authentication on Admin Routes"
+    cwe_id: "CWE-287"
+    owasp_category: "A07:2025-Authentication Failures"
+    severity: "CRITICAL"
+    description: >
+      Admin endpoints (/admin and /admin/users) serve privileged user listings
+      without verifying an authenticated session or admin role.
+    vulnerable_file: "app/target_lab/vulnerable_routes/admin_routes.py"
+    vulnerable_lines:
+      start: 12
+      end: 39
+    route_or_symbol: "GET /admin, GET /admin/users"
+    expected_safe_proof: >
+      Unauthenticated GET /admin/users returns HTTP 200 with user records in
+      vulnerable state; after patching, unauthenticated requests return 401/302,
+      non-admin users return 403, and authenticated admin still receives 200.
+    fix_expectation: "Enforce session authentication and server-side role == 'admin' authorization."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v02_broken_auth_admin_route"
+    patch_capable: true
+
+  - case_id: "V03"
+    title: "Reflected XSS in Catalog Search"
+    cwe_id: "CWE-79"
+    owasp_category: "A05:2025-Injection"
+    severity: "HIGH"
+    description: >
+      Search query parameter q on GET /search is rendered with Jinja2 | safe,
+      reflecting raw HTML and script tags without output encoding.
+    vulnerable_file: "app/target_lab/templates/search.html"
+    vulnerable_lines:
+      start: 9
+      end: 11
+    route_or_symbol: "GET /search"
+    expected_safe_proof: >
+      Requesting /search?q=<script>alert('v03')</script> returns the raw unescaped
+      script tag in the HTML response body; after patching, output is HTML-escaped.
+    fix_expectation: "Remove the Jinja2 | safe filter so auto-escaping encodes HTML metacharacters."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v03_reflected_xss_search"
+    patch_capable: true
+
+  - case_id: "V04"
+    title: "Stored XSS in Feedback Comments"
+    cwe_id: "CWE-79"
+    owasp_category: "A05:2025-Injection"
+    severity: "HIGH"
+    description: >
+      Feedback comment body persisted via POST /comments is rendered on GET /comments
+      with Jinja2 | safe, allowing persistent script injection.
+    vulnerable_file: "app/target_lab/templates/comments.html"
+    vulnerable_lines:
+      start: 12
+      end: 14
+    route_or_symbol: "POST /comments, GET /comments"
+    expected_safe_proof: >
+      Posting <svg onload=alert('v04')> and fetching GET /comments returns the raw
+      unescaped SVG payload; after patching, the rendered output is HTML-escaped.
+    fix_expectation: "Remove | safe in comments.html so Jinja2 escapes stored comment content."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v04_stored_xss_comments"
+    patch_capable: true
+
+  - case_id: "V05"
+    title: "Hardcoded Signing Secret in Token Service"
+    cwe_id: "CWE-798"
+    owasp_category: "A07:2025-Authentication Failures"
+    severity: "HIGH"
+    description: >
+      A static hardcoded signing key literal is embedded in token_service.py and
+      used directly for HMAC token signing and verification.
+    vulnerable_file: "app/target_lab/vulnerable_routes/token_service.py"
+    vulnerable_lines:
+      start: 10
+      end: 21
+    route_or_symbol: "POST /api/token-verify (LAB_TOKEN_SIGNING_SECRET)"
+    expected_safe_proof: >
+      Forging an HMAC signature with the known hardcoded string against
+      POST /api/token-verify returns HTTP 200 valid=true; after patching to load
+      from environment configuration without a static fallback, the hardcoded token fails.
+    fix_expectation: "Read signing secret from an environment variable with no hardcoded literal."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v05_hardcoded_secret"
+    patch_capable: true
+
+  - case_id: "V06"
+    title: "Path Traversal in File Download"
+    cwe_id: "CWE-22"
+    owasp_category: "A01:2025-Broken Access Control"
+    severity: "HIGH"
+    description: >
+      GET /download joins the user-controlled file parameter directly onto the
+      sample directory without canonical path containment checks.
+    vulnerable_file: "app/target_lab/vulnerable_routes/file_routes.py"
+    vulnerable_lines:
+      start: 22
+      end: 27
+    route_or_symbol: "GET /download"
+    expected_safe_proof: >
+      Requesting /download?file=../secret_lab_note.txt reads the lab sentinel file
+      outside sample_files/; after patching, traversal requests return 400/403/404
+      while /download?file=welcome.txt continues to return 200.
+    fix_expectation: "Resolve Path(base_dir) and Path(target) and verify target.is_relative_to(base)."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v06_path_traversal_download"
+    patch_capable: true
+
+  - case_id: "V07"
+    title: "Missing CSRF Protection on Profile Update"
+    cwe_id: "CWE-352"
+    owasp_category: "A01:2025-Broken Access Control"
+    severity: "MEDIUM"
+    description: >
+      POST /profile/update mutates user email and bio without validating a
+      per-session CSRF token or origin check.
+    vulnerable_file: "app/target_lab/vulnerable_routes/profile_routes.py"
+    vulnerable_lines:
+      start: 41
+      end: 64
+    route_or_symbol: "POST /profile/update"
+    expected_safe_proof: >
+      An authenticated POST /profile/update lacking any CSRF token succeeds with
+      302 and updates the profile email; after patching, missing/invalid CSRF tokens
+      are rejected with HTTP 403.
+    fix_expectation: "Generate and validate a per-session CSRF token on profile form submission."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v07_missing_csrf_profile_update"
+    patch_capable: true
+
+  - case_id: "V08"
+    title: "Insecure Direct Object Reference on User Notes"
+    cwe_id: "CWE-639"
+    owasp_category: "A01:2025-Broken Access Control"
+    severity: "HIGH"
+    description: >
+      GET /notes/<note_id> fetches a note solely by primary key without checking
+      that the authenticated user owns the requested note.
+    vulnerable_file: "app/target_lab/vulnerable_routes/note_routes.py"
+    vulnerable_lines:
+      start: 21
+      end: 25
+    route_or_symbol: "GET /notes/<int:note_id>"
+    expected_safe_proof: >
+      Logged in as alice (user_id=2), requesting /notes/2 returns bob's private
+      sentinel note; after patching, cross-user note access returns 403 or 404.
+    fix_expectation: "Filter notes query by owner_id = session['user_id'] or enforce ownership check."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v08_idor_user_notes"
+    patch_capable: true
+
+  - case_id: "V09"
+    title: "Weak Session Cookie Configuration"
+    cwe_id: "CWE-614"
+    owasp_category: "A02:2025-Security Misconfiguration"
+    severity: "MEDIUM"
+    description: >
+      Flask session cookies are configured with SESSION_COOKIE_HTTPONLY=False,
+      SESSION_COOKIE_SECURE=False, and SESSION_COOKIE_SAMESITE=None (also CWE-1004).
+    vulnerable_file: "app/target_lab/vulnerable_routes/session_config.py"
+    vulnerable_lines:
+      start: 8
+      end: 12
+    route_or_symbol: "apply_session_cookie_config"
+    expected_safe_proof: >
+      Set-Cookie header returned by POST /login omits HttpOnly and SameSite flags;
+      after patching, HttpOnly and SameSite=Lax (and Secure when HTTPS) are present.
+    fix_expectation: "Set SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', and Secure in HTTPS."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v09_weak_session_cookie_flags"
+    patch_capable: true
+
+  - case_id: "V10"
+    title: "Verbose Debug Traceback Exposure"
+    cwe_id: "CWE-209"
+    owasp_category: "A02:2025-Security Misconfiguration"
+    severity: "MEDIUM"
+    description: >
+      GET /item-lookup catches exceptions and returns full Python tracebacks and
+      raw exception details in the HTTP 500 JSON payload.
+    vulnerable_file: "app/target_lab/vulnerable_routes/error_routes.py"
+    vulnerable_lines:
+      start: 31
+      end: 42
+    route_or_symbol: "GET /item-lookup"
+    expected_safe_proof: >
+      Requesting /item-lookup?id=not_an_int returns HTTP 500 containing Python
+      traceback strings; after patching, a generic error JSON is returned without traceback.
+    fix_expectation: "Log stack traces server-side and return a generic error payload to clients."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v10_verbose_error_traceback"
+    patch_capable: true
+
+  - case_id: "V11"
+    title: "Unrestricted File Upload"
+    cwe_id: "CWE-434"
+    owasp_category: "A06:2025-Insecure Design"
+    severity: "HIGH"
+    description: >
+      POST /upload accepts arbitrary file extensions (.py, .html, .exe) and saves
+      the uploaded file using the unsanitized client-supplied filename.
+    vulnerable_file: "app/target_lab/vulnerable_routes/upload_routes.py"
+    vulnerable_lines:
+      start: 35
+      end: 38
+    route_or_symbol: "POST /upload"
+    expected_safe_proof: >
+      Uploading payload.py while logged in returns HTTP 201 and writes payload.py;
+      after patching, disallowed extensions return HTTP 400 while .txt uploads succeed.
+    fix_expectation: "Enforce an extension allowlist (.txt, .md, .csv), secure_filename(), and size cap."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v11_unsafe_file_upload"
+    patch_capable: true
+
+  - case_id: "V12"
+    title: "OS Command Injection in Checksum Tool"
+    cwe_id: "CWE-78"
+    owasp_category: "A05:2025-Injection"
+    severity: "CRITICAL"
+    description: >
+      GET /tools/checksum passes user-supplied filename into subprocess.run(..., shell=True)
+      via string formatting, allowing shell metacharacter command chaining.
+    vulnerable_file: "app/target_lab/vulnerable_routes/tools_routes.py"
+    vulnerable_lines:
+      start: 23
+      end: 30
+    route_or_symbol: "GET /tools/checksum"
+    expected_safe_proof: >
+      Requesting /tools/checksum?filename=welcome.txt+%26%26+echo+PATCHZERO_CMD_MARKER
+      outputs PATCHZERO_CMD_MARKER in diag_output; after patching to disallow shell=True
+      and validate filenames, command chaining does not execute.
+    fix_expectation: "Avoid shell=True, validate filename against an allowlist, and pass argument lists."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v12_command_injection_checksum"
+    patch_capable: true
+
+  - case_id: "V13"
+    title: "Open Redirect in Navigation Helper"
+    cwe_id: "CWE-601"
+    owasp_category: "A01:2025-Broken Access Control"
+    severity: "MEDIUM"
+    description: >
+      GET /go redirects directly to the user-supplied next query parameter without
+      checking whether the target is a local relative path.
+    vulnerable_file: "app/target_lab/vulnerable_routes/redirect_routes.py"
+    vulnerable_lines:
+      start: 12
+      end: 15
+    route_or_symbol: "GET /go"
+    expected_safe_proof: >
+      Requesting /go?next=https://evil.example/phish returns HTTP 302 with Location
+      pointing to https://evil.example/phish; after patching, external redirects are blocked.
+    fix_expectation: "Allow only safe relative paths (empty scheme and netloc) or an explicit allowlist."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v13_open_redirect"
+    patch_capable: true
+
+  - case_id: "V14"
+    title: "Insecure CORS Origin Reflection"
+    cwe_id: "CWE-942"
+    owasp_category: "A02:2025-Security Misconfiguration"
+    severity: "MEDIUM"
+    description: >
+      GET /api/public-summary reflects any client-supplied Origin header into
+      Access-Control-Allow-Origin while enabling Access-Control-Allow-Credentials: true.
+    vulnerable_file: "app/target_lab/vulnerable_routes/cors_routes.py"
+    vulnerable_lines:
+      start: 23
+      end: 29
+    route_or_symbol: "GET /api/public-summary"
+    expected_safe_proof: >
+      Sending Origin: https://untrusted.example returns matching
+      Access-Control-Allow-Origin and Allow-Credentials: true; after patching,
+      untrusted origins are not reflected.
+    fix_expectation: "Validate Origin against an explicit trusted origin allowlist before emitting CORS headers."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v14_insecure_cors_reflection"
+    patch_capable: true
+
+  - case_id: "V15"
+    title: "Missing HTTP Security Headers"
+    cwe_id: "CWE-693"
+    owasp_category: "A02:2025-Security Misconfiguration"
+    severity: "LOW"
+    description: >
+      Lab responses omit defensive HTTP headers such as X-Content-Type-Options,
+      X-Frame-Options, Content-Security-Policy, and Referrer-Policy.
+    vulnerable_file: "app/target_lab/vulnerable_routes/headers_middleware.py"
+    vulnerable_lines:
+      start: 11
+      end: 15
+    route_or_symbol: "register_security_headers"
+    expected_safe_proof: >
+      GET / omits X-Content-Type-Options and X-Frame-Options headers; after patching,
+      defensive headers are present on responses.
+    fix_expectation: "Set X-Content-Type-Options, X-Frame-Options, CSP, and Referrer-Policy in after_request."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v15_missing_security_headers"
+    patch_capable: true
+
+  - case_id: "V16"
+    title: "Weak Unsalted MD5 Password Storage"
+    cwe_id: "CWE-916"
+    owasp_category: "A04:2025-Cryptographic Failures"
+    severity: "HIGH"
+    description: >
+      password_utils.hash_password uses unsalted MD5 without key stretching,
+      making stored password digests vulnerable to fast offline cracking.
+    vulnerable_file: "app/target_lab/vulnerable_routes/password_utils.py"
+    vulnerable_lines:
+      start: 8
+      end: 10
+    route_or_symbol: "hash_password"
+    expected_safe_proof: >
+      Calling hash_password('alice123') yields the deterministic 32-char unsalted
+      MD5 digest; after patching, a salted adaptive KDF (e.g. scrypt/pbkdf2) is used.
+    fix_expectation: "Use werkzeug.security.generate_password_hash and check_password_hash."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v16_weak_password_storage"
+    patch_capable: true
+
+  - case_id: "V17"
+    title: "Sensitive Password Data Written to Logs"
+    cwe_id: "CWE-532"
+    owasp_category: "A09:2025-Security Logging and Alerting Failures"
+    severity: "MEDIUM"
+    description: >
+      POST /api/auth-audit records the user's plaintext password into the audit log
+      file and Python logger.
+    vulnerable_file: "app/target_lab/vulnerable_routes/logging_routes.py"
+    vulnerable_lines:
+      start: 22
+      end: 29
+    route_or_symbol: "POST /api/auth-audit (record_auth_audit)"
+    expected_safe_proof: >
+      Posting a test secret to /api/auth-audit writes the plaintext secret into
+      lab_audit.log; after patching, sensitive fields are redacted before logging.
+    fix_expectation: "Redact passwords and tokens (e.g., password=[REDACTED]) before writing logs."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v17_sensitive_data_in_logs"
+    patch_capable: true
+
+  - case_id: "V18"
+    title: "Known Vulnerable Dependency Pin in Controlled Lab Manifest"
+    cwe_id: "CWE-1104"
+    owasp_category: "A03:2025-Software Supply Chain Failures"
+    severity: "MEDIUM"
+    description: >
+      Controlled lab manifest app/target_lab/requirements-lab.txt pins outdated
+      package versions (Flask==2.0.1, Jinja2==2.11.3, urllib3==1.26.4, Werkzeug==2.0.1)
+      for isolated SCA benchmark evaluation without affecting runtime dependencies.
+    vulnerable_file: "app/target_lab/requirements-lab.txt"
+    vulnerable_lines:
+      start: 4
+      end: 7
+    route_or_symbol: "app/target_lab/requirements-lab.txt"
+    expected_safe_proof: >
+      Parsing requirements-lab.txt finds outdated pins Flask==2.0.1 and urllib3==1.26.4;
+      after remediation, versions are upgraded to patched compatible releases.
+    fix_expectation: "Upgrade pinned packages in requirements-lab.txt to supported fixed versions."
+    test_file: "app/tests/security/test_lab_vulnerabilities.py"
+    test_name: "test_v18_vulnerable_dependency_manifest"
+    patch_capable: false

@@ -1,0 +1,23 @@
+case_id: V07
+title: Missing CSRF Protection on Profile Update
+cwe_id: CWE-352
+owasp_category: A01:2025-Broken Access Control
+severity: MEDIUM
+description: 'POST /profile/update mutates user email and bio without validating a
+  per-session CSRF token or origin check.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/profile_routes.py
+vulnerable_lines:
+  start: 41
+  end: 64
+route_or_symbol: POST /profile/update
+expected_safe_proof: 'An authenticated POST /profile/update lacking any CSRF token
+  succeeds with 302 and updates the profile email; after patching, missing/invalid
+  CSRF tokens are rejected with HTTP 403.
+
+  '
+fix_expectation: Generate and validate a per-session CSRF token on profile form submission.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v07_missing_csrf_profile_update
+patch_capable: true

@@ -1,0 +1,24 @@
+case_id: V01
+title: SQL Injection in Login Query
+cwe_id: CWE-89
+owasp_category: A05:2025-Injection
+severity: CRITICAL
+description: 'User-supplied username in POST /login is interpolated directly into
+  a raw SQLite SELECT statement, allowing authentication bypass with SQL comment syntax.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/auth_routes.py
+vulnerable_lines:
+  start: 71
+  end: 76
+route_or_symbol: POST /login
+expected_safe_proof: 'Submitting username="admin'' -- " with an arbitrary password
+  returns a 302 redirect to /dashboard as admin in vulnerable state; after patching,
+  it must return 401 Unauthorized while valid alice/alice123 login continues to pass.
+
+  '
+fix_expectation: Use parameterized SQLite query placeholders (?) for username and
+  password_hash.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v01_sql_injection_login
+patch_capable: true

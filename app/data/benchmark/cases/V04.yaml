@@ -1,0 +1,22 @@
+case_id: V04
+title: Stored XSS in Feedback Comments
+cwe_id: CWE-79
+owasp_category: A05:2025-Injection
+severity: HIGH
+description: 'Feedback comment body persisted via POST /comments is rendered on GET
+  /comments with Jinja2 | safe, allowing persistent script injection.
+
+  '
+vulnerable_file: app/target_lab/templates/comments.html
+vulnerable_lines:
+  start: 12
+  end: 14
+route_or_symbol: POST /comments, GET /comments
+expected_safe_proof: 'Posting <svg onload=alert(''v04'')> and fetching GET /comments
+  returns the raw unescaped SVG payload; after patching, the rendered output is HTML-escaped.
+
+  '
+fix_expectation: Remove | safe in comments.html so Jinja2 escapes stored comment content.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v04_stored_xss_comments
+patch_capable: true

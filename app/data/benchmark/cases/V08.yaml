@@ -1,0 +1,24 @@
+case_id: V08
+title: Insecure Direct Object Reference on User Notes
+cwe_id: CWE-639
+owasp_category: A01:2025-Broken Access Control
+severity: HIGH
+description: 'GET /notes/<note_id> fetches a note solely by primary key without checking
+  that the authenticated user owns the requested note.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/note_routes.py
+vulnerable_lines:
+  start: 21
+  end: 25
+route_or_symbol: GET /notes/<int:note_id>
+expected_safe_proof: 'Logged in as alice (user_id=2), requesting /notes/2 returns
+  bob''s private sentinel note; after patching, cross-user note access returns 403
+  or 404.
+
+  '
+fix_expectation: Filter notes query by owner_id = session['user_id'] or enforce ownership
+  check.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v08_idor_user_notes
+patch_capable: true

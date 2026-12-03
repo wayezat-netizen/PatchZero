@@ -1,0 +1,23 @@
+case_id: V16
+title: Weak Unsalted MD5 Password Storage
+cwe_id: CWE-916
+owasp_category: A04:2025-Cryptographic Failures
+severity: HIGH
+description: 'password_utils.hash_password uses unsalted MD5 without key stretching,
+  making stored password digests vulnerable to fast offline cracking.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/password_utils.py
+vulnerable_lines:
+  start: 8
+  end: 10
+route_or_symbol: hash_password
+expected_safe_proof: 'Calling hash_password(''alice123'') yields the deterministic
+  32-char unsalted MD5 digest; after patching, a salted adaptive KDF (e.g. scrypt/pbkdf2)
+  is used.
+
+  '
+fix_expectation: Use werkzeug.security.generate_password_hash and check_password_hash.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v16_weak_password_storage
+patch_capable: true

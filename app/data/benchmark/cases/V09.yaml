@@ -1,0 +1,24 @@
+case_id: V09
+title: Weak Session Cookie Configuration
+cwe_id: CWE-614
+owasp_category: A02:2025-Security Misconfiguration
+severity: MEDIUM
+description: 'Flask session cookies are configured with SESSION_COOKIE_HTTPONLY=False,
+  SESSION_COOKIE_SECURE=False, and SESSION_COOKIE_SAMESITE=None (also CWE-1004).
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/session_config.py
+vulnerable_lines:
+  start: 8
+  end: 12
+route_or_symbol: apply_session_cookie_config
+expected_safe_proof: 'Set-Cookie header returned by POST /login omits HttpOnly and
+  SameSite flags; after patching, HttpOnly and SameSite=Lax (and Secure when HTTPS)
+  are present.
+
+  '
+fix_expectation: Set SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
+  and Secure in HTTPS.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v09_weak_session_cookie_flags
+patch_capable: true

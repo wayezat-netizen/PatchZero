@@ -1,0 +1,25 @@
+case_id: V18
+title: Known Vulnerable Dependency Pin in Controlled Lab Manifest
+cwe_id: CWE-1104
+owasp_category: A03:2025-Software Supply Chain Failures
+severity: MEDIUM
+description: 'Controlled lab manifest app/target_lab/requirements-lab.txt pins outdated
+  package versions (Flask==2.0.1, Jinja2==2.11.3, urllib3==1.26.4, Werkzeug==2.0.1)
+  for isolated SCA benchmark evaluation without affecting runtime dependencies.
+
+  '
+vulnerable_file: app/target_lab/requirements-lab.txt
+vulnerable_lines:
+  start: 4
+  end: 7
+route_or_symbol: app/target_lab/requirements-lab.txt
+expected_safe_proof: 'Parsing requirements-lab.txt finds outdated pins Flask==2.0.1
+  and urllib3==1.26.4; after remediation, versions are upgraded to patched compatible
+  releases.
+
+  '
+fix_expectation: Upgrade pinned packages in requirements-lab.txt to supported fixed
+  versions.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v18_vulnerable_dependency_manifest
+patch_capable: false

@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+
+# Environment & local secrets
+.env
+.env.local
+
+# SQLite lab databases & runtime logs/uploads
+*.db
+*.sqlite
+*.sqlite3
+app/target_lab/lab.db
+app/target_lab/lab_audit.log
+app/target_lab/uploads/*
+!app/target_lab/uploads/.gitkeep
+app/artifacts/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

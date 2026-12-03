@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>Dashboard — {{ user['username'] }}</h2>
+  <p>Email: {{ user['email'] }} | Role: {{ user['role'] }}</p>
+  <p>Bio: {{ user['bio'] }}</p>
+  <h3>Your Notes</h3>
+  <ul>
+    {% for note in notes %}
+      <li><a href="/notes/{{ note['id'] }}">{{ note['title'] }}</a></li>
+    {% else %}
+      <li>No notes available.</li>
+    {% endfor %}
+  </ul>
+  <p>Quick actions: <a href="/download?file=welcome.txt">Download welcome.txt</a> | <a href="/go?next=/search">Go to Search</a></p>
+</div>
+{% endblock %}

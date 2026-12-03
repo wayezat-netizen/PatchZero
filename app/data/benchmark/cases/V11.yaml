@@ -1,0 +1,24 @@
+case_id: V11
+title: Unrestricted File Upload
+cwe_id: CWE-434
+owasp_category: A06:2025-Insecure Design
+severity: HIGH
+description: 'POST /upload accepts arbitrary file extensions (.py, .html, .exe) and
+  saves the uploaded file using the unsanitized client-supplied filename.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/upload_routes.py
+vulnerable_lines:
+  start: 35
+  end: 38
+route_or_symbol: POST /upload
+expected_safe_proof: 'Uploading payload.py while logged in returns HTTP 201 and writes
+  payload.py; after patching, disallowed extensions return HTTP 400 while .txt uploads
+  succeed.
+
+  '
+fix_expectation: Enforce an extension allowlist (.txt, .md, .csv), secure_filename(),
+  and size cap.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v11_unsafe_file_upload
+patch_capable: true

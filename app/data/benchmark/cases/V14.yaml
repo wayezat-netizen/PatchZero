@@ -1,0 +1,23 @@
+case_id: V14
+title: Insecure CORS Origin Reflection
+cwe_id: CWE-942
+owasp_category: A02:2025-Security Misconfiguration
+severity: MEDIUM
+description: 'GET /api/public-summary reflects any client-supplied Origin header into
+  Access-Control-Allow-Origin while enabling Access-Control-Allow-Credentials: true.
+
+  '
+vulnerable_file: app/target_lab/vulnerable_routes/cors_routes.py
+vulnerable_lines:
+  start: 23
+  end: 29
+route_or_symbol: GET /api/public-summary
+expected_safe_proof: 'Sending Origin: https://untrusted.example returns matching Access-Control-Allow-Origin
+  and Allow-Credentials: true; after patching, untrusted origins are not reflected.
+
+  '
+fix_expectation: Validate Origin against an explicit trusted origin allowlist before
+  emitting CORS headers.
+test_file: app/tests/security/test_lab_vulnerabilities.py
+test_name: test_v14_insecure_cors_reflection
+patch_capable: true
