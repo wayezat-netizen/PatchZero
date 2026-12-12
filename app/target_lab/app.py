@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 from flask import Flask
 
 from app.target_lab.config import (
@@ -15,7 +16,7 @@ from app.target_lab.config import (
     LabConfig,
     is_production_env,
 )
-from app.target_lab.database import reset_database, reset_lab_filesystem
+from app.target_lab.database import get_connection, reset_database, reset_lab_filesystem
 from app.target_lab.vulnerable_routes.admin_routes import admin_bp
 from app.target_lab.vulnerable_routes.auth_routes import auth_bp
 from app.target_lab.vulnerable_routes.comment_routes import comment_bp
@@ -90,8 +91,8 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
     if app.config["LAB_MODE"] and not is_production_env():
         app.register_blueprint(lab_hooks_bp)
 
-    # Ensure baseline database and sample files exist on clean startup
-    if not app.config["DB_PATH"].exists():
+    # Ensure baseline database, schema, and sample files exist on clean startup
+    if not _has_lab_schema(app.config["DB_PATH"]):
         reset_database(
             app.config["DB_PATH"],
             reset_files=True,
@@ -115,8 +116,27 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
 from app.target_lab.vulnerable_routes.tools_routes import tools_bp  # noqa: E402
 
 
+def _has_lab_schema(db_path: Path) -> bool:
+    """Return True only when the SQLite lab database exists and has its core tables."""
+    if not db_path.is_file() or db_path.stat().st_size == 0:
+        return False
+    try:
+        conn = get_connection(db_path)
+        try:
+            tables = {
+                r["name"]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            return {"users", "items", "comments", "notes"}.issubset(tables)
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
 def main() -> None:
     """Run the local target lab development server."""
+    load_dotenv(override=False)
     cfg = LabConfig.from_env()
     app = create_app()
     app.run(host=cfg.host, port=cfg.port, debug=False)

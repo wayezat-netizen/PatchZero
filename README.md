@@ -1,52 +1,42 @@
-# PatchZero — Target Lab & Benchmark (Member 1)
+# PatchZero — Autonomous Red-Team & Self-Healing Developer Security Platform
 
-PatchZero is an AI-assisted developer security platform prototype. This repository currently provides **Member 1's Target Application, Benchmark Manifest, and Regression/Security Test Suite** per the PatchZero Master Technical Specification.
+PatchZero is an AI-assisted developer security platform prototype built per the PatchZero Master Technical Specification. It ingests local target lab snapshots, ZIP archives, selected source files, public GitHub repositories, or authorized website URLs; performs SAST (`Semgrep`, `Bandit`) and bounded Web DAST (`web_dast`); runs LangGraph-orchestrated Triage, Red-Team verification, Blue-Team unified-diff patching in disposable workspaces, and independent multi-gate verification with deterministic rollback.
 
 > **Safety Notice:** `app/target_lab` is an **intentionally vulnerable local Flask/SQLite lab**. Never expose it to public networks or run it with `PATCHZERO_ENV=production`. Test-only hooks (`/_lab/*`) are disabled automatically when `PATCHZERO_LAB_MODE` is false or `PATCHZERO_ENV=production`.
 
 ## Quick Start (Windows PowerShell)
 
 ```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-copy .env.example .env
+# 1. Setup virtual environment, dependencies, .env, and lab DB
+.\scripts\setup.ps1
 
-# Reset / seed the deterministic lab database
-python -m app.target_lab.reset
+# 2. Run the full test suite (unit, integration, regression, security)
+.\.venv\Scripts\python.exe -m pytest -v
 
-# Run the intentionally vulnerable Flask lab (http://127.0.0.1:5001)
-python -m app.target_lab.app
+# 3. Launch the 9-screen Streamlit Developer Security Console
+.\scripts\run_ui.ps1
 
-# Run the full test suite (unit, integration, regression, security)
-pytest -q
+# 4. Optional: Launch FastAPI /api/v1 Swagger backend (http://127.0.0.1:8000/docs)
+.\scripts\run_api.ps1
+
+# 5. Optional: Run the standalone intentionally vulnerable Flask lab (http://127.0.0.1:5001)
+.\.venv\Scripts\python.exe -m app.target_lab.app
 ```
 
-## Quick Start (Bash / Linux / macOS)
+## Platform Capabilities Implemented
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-cp .env.example .env
-
-python -m app.target_lab.reset
-python -m app.target_lab.app
-pytest -q
-```
-
-## Member 1 Deliverables Included
-
-- **Target Lab App (`app/target_lab/`)**: Flask + SQLite portal with registration, login/logout, user dashboard, item search, feedback comments, file download/upload, user notes, profile updates, diagnostics, and admin panel.
-- **18 Isolated Vulnerability Cases (`V01`–`V18`)**: Mapped to CWE IDs in `app/target_lab/vulnerable_routes/` and cataloged in `app/data/benchmark/manifest.yaml` and `app/data/benchmark/cases/`.
-- **Deterministic Reset & Seed (`app/target_lab/reset.py`, `scripts/reset_lab.ps1`, `scripts/reset_lab.sh`)**: Restores SQLite tables, sample files, and clean upload directory.
-- **Test Suites (`app/tests/`)**:
-  - `regression/test_normal_features.py`: Baseline normal-behavior regression suite.
-  - `security/test_lab_vulnerabilities.py`: Safe, bounded lab-only verification proofs for all 18 cases (`V01`–`V18`).
-  - `unit/` & `integration/`: Lab mode guards, database seeding/reset, and manifest schema validation.
-- **Documentation (`docs/`)**: Route contract (`docs/lab-routes.md`), architecture overview (`docs/architecture.md`), and sprint status (`docs/sprint-status.md`).
+- **Target Lab & Benchmark (`app/target_lab/`, `app/data/benchmark/`)**: Flask + SQLite portal with 18 isolated vulnerability cases (`V01`–`V18`), deterministic reset CLI (`python -m app.target_lab.reset`), normal-feature regression suite, and bounded security proofs.
+- **Project Profiling & Static Analysis (`app/core/profiler/`, `app/analyzers/`)**: Non-executing language/framework/manifest inventory, timed `SemgrepAdapter` + `BanditAdapter`, custom Python/HTML/JS/TS rules, secret redaction, canonical `Finding`/`Evidence` normalization, and per-language coverage reporting.
+- **Website URL Black-Box DAST (`app/analyzers/web_dast.py`)**: Scope-enforced passive discovery and checks (headers, cookie flags, CORS, traceback leakage, POST form CSRF) plus optional bounded active GET probes (reflected XSS, open redirect), blocking private/loopback/metadata IPs unless local lab mode is enabled.
+- **AI Agents & Verification Loop (`app/agents/`, `app/core/patches/`, `app/core/verification/`)**:
+  - Replaceable `LLMProvider` (`MockLLMProvider` offline mode + `OpenAICompatibleLLMProvider` via env/Settings).
+  - Bounded Red-Team probes for 16 lab cases (`V01`–`V15`, `V17`) against isolated lab instances.
+  - Blue-Team minimal unified-diff generation with path containment, protected-file, and secret-injection validation inside disposable `PatchWorkspace` copies (original files verified untouched via SHA-256).
+  - Independent `PatchVerifier` supporting both Target Lab proof re-check + regression and general external repositories (syntax check, SAST re-scan verification, and auto-discovered project pytest suite).
+- **Dashboard, Intake, API & Reports (`app/ui/Home.py`, `app/core/intake/`, `app/api/`, `app/core/reporting/`)**: Safe ZIP/files/GitHub/URL/lab intake, SQLite persistence, live Battle Log streaming, 9-screen Streamlit console, FastAPI `/api/v1` endpoints, and XSS-safe JSON/HTML reports.
 
 ## Known Limitations
 
-- Member 2 (Semgrep/Bandit analyzers & Finding normalizer), Member 3 (LangGraph Red/Blue/Verifier agents), and Member 4 (Streamlit dashboard & FastAPI platform API) modules are intentionally not implemented in this Member 1 scope.
-- Lab vulnerability tests verify the *vulnerable baseline* in local test mode; once Member 3's patching pipeline runs on a disposable copy, `regression` must remain green while `security` tests verify the fix.
+- Offline `MockLLMProvider` covers deterministic patch patterns for key lab cases and common single-file CWEs; arbitrary complex codebases require configuring a hosted OpenAI-compatible LLM provider in **9. Settings / Safety** or `.env`.
+- External repository verification discovers Python `pytest` suites automatically; repositories with no tests mark the regression gate as `SKIPPED` rather than falsely claiming regression pass.
+- Red-Team runtime exploit probes target the controlled lab routes; static-only external repositories are verified via SAST re-scan + project tests unless an authorized running URL is also assessed.

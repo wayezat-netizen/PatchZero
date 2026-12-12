@@ -1,0 +1,66 @@
+rules:
+  - id: patchzero.js.eval-injection
+    message: Dynamic code evaluation via eval() can execute attacker-controlled strings.
+    severity: HIGH
+    languages: [javascript, typescript]
+    pattern: eval($INPUT)
+    metadata:
+      cwe: "CWE-95"
+      owasp: "A05:2025-Injection"
+      confidence: MEDIUM
+      short description: Dynamic eval() execution
+      remediation: Avoid eval(); parse structured data with JSON.parse() or use explicit dispatch tables.
+      references: ["https://cwe.mitre.org/data/definitions/95.html"]
+
+  - id: patchzero.js.dom-xss-innerhtml
+    message: Assigning to innerHTML or dangerouslySetInnerHTML may introduce DOM XSS if input is unescaped.
+    severity: HIGH
+    languages: [javascript, typescript]
+    pattern-either:
+      - pattern: $EL.innerHTML = $VAL
+      - pattern: '<$TAG dangerouslySetInnerHTML={{ __html: $VAL }} />'
+      - pattern: '<$TAG dangerouslySetInnerHTML={{ __html: $VAL }}>...</$TAG>'
+    metadata:
+      cwe: "CWE-79"
+      owasp: "A05:2025-Injection"
+      confidence: MEDIUM
+      short description: Unsafe DOM HTML sink (innerHTML / dangerouslySetInnerHTML)
+      remediation: Use textContent or sanitize HTML with a vetted sanitizer before rendering.
+      references: ["https://cwe.mitre.org/data/definitions/79.html"]
+
+  - id: patchzero.js.child-process-exec
+    message: child_process.exec runs via a shell; prefer execFile/spawn with argument arrays.
+    severity: HIGH
+    languages: [javascript, typescript]
+    pattern-either:
+      - pattern: child_process.exec(...)
+      - pattern: exec($CMD, ...)
+    metadata:
+      cwe: "CWE-78"
+      owasp: "A05:2025-Injection"
+      confidence: MEDIUM
+      short description: Shell execution via child_process.exec
+      remediation: Replace exec() with execFile() or spawn() using shell=false and an explicit argument array.
+      references: ["https://cwe.mitre.org/data/definitions/78.html"]
+
+  - id: patchzero.js.hardcoded-secret
+    message: Credential-like literal assigned in JS/TS source; load secrets from environment configuration.
+    severity: HIGH
+    languages: [javascript, typescript]
+    patterns:
+      - pattern-either:
+          - pattern: const $VAR = "$VAL"
+          - pattern: let $VAR = "$VAL"
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i)^[A-Z0-9_]*(SECRET|API_KEY|JWT_SECRET|PASSWORD|TOKEN)[A-Z0-9_]*$
+      - metavariable-regex:
+          metavariable: $VAL
+          regex: .{6,}
+    metadata:
+      cwe: "CWE-798"
+      owasp: "A07:2025-Authentication Failures"
+      confidence: MEDIUM
+      short description: Hardcoded secret in JS/TS source
+      remediation: Read secrets from process.env or a secret manager rather than committing string literals.
+      references: ["https://cwe.mitre.org/data/definitions/798.html"]

@@ -15,12 +15,15 @@ build/
 
 # SQLite lab databases & runtime logs/uploads
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 app/target_lab/lab.db
 app/target_lab/lab_audit.log
 app/target_lab/uploads/*
 !app/target_lab/uploads/.gitkeep
+artifacts/
 app/artifacts/
 
 # OS / IDE

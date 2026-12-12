@@ -6,11 +6,14 @@ import argparse
 import json
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 from app.target_lab.config import LabConfig
 from app.target_lab.database import reset_database
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_dotenv(override=False)
     parser = argparse.ArgumentParser(
         description="Reset and re-seed the PatchZero vulnerable Flask/SQLite lab."
     )

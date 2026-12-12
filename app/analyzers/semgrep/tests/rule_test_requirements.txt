@@ -1,0 +1,4 @@
+# ruleid: patchzero.generic.vulnerable-pinned-dependency
+Flask==2.0.1
+# ok: patchzero.generic.vulnerable-pinned-dependency
+Flask==3.1.0

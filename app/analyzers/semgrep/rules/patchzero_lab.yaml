@@ -1,0 +1,395 @@
+rules:
+  - id: patchzero.python.flask-debug-enabled
+    message: Flask debug mode is enabled and may expose interactive debugging controls.
+    severity: HIGH
+    languages: [python]
+    pattern: app.run(..., debug=True, ...)
+    metadata:
+      cwe: "CWE-489"
+      owasp: "A02:2025-Security Misconfiguration"
+      confidence: HIGH
+      short description: Flask debug mode enabled
+      remediation: Disable debug mode outside isolated local development.
+      references: ["https://cwe.mitre.org/data/definitions/489.html"]
+
+  - id: patchzero.python.sqli-string-format
+    message: SQL query appears to be constructed using string interpolation or concatenation instead of parameterization.
+    severity: CRITICAL
+    languages: [python]
+    pattern-either:
+      - pattern: $CONN.execute(f"...", ...)
+      - pattern: $CONN.execute("..." % ..., ...)
+      - pattern: $CONN.execute("...".format(...), ...)
+      - pattern: $CONN.execute($A + $B, ...)
+      - patterns:
+          - pattern-inside: |
+              $QUERY = $SQL
+              ...
+          - pattern: $CONN.execute($QUERY)
+          - metavariable-regex:
+              metavariable: $SQL
+              regex: (?is).*(SELECT|INSERT|UPDATE|DELETE)\b.*\{.*
+    metadata:
+      cwe: "CWE-89"
+      owasp: "A05:2025-Injection"
+      confidence: HIGH
+      short description: SQL injection via string-interpolated query
+      remediation: Use parameterized SQL placeholders (?, %s) and pass user values as bind parameters.
+      references: ["https://cwe.mitre.org/data/definitions/89.html"]
+
+  - id: patchzero.python.flask-admin-missing-auth
+    message: Admin Flask route does not enforce session role authorization.
+    severity: CRITICAL
+    languages: [python]
+    patterns:
+      - pattern: |
+          @$BP.route($PATH, ...)
+          def $FUNC(...):
+            ...
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: ^["']/admin
+      - pattern-not-inside: |
+          def $FUNC(...):
+            ...
+            if <... session["role"] ...>:
+              ...
+            ...
+      - pattern-not-inside: |
+          def $FUNC(...):
+            ...
+            if <... session.get("role", ...) ...>:
+              ...
+            ...
+    metadata:
+      cwe: "CWE-287"
+      owasp: "A07:2025-Authentication Failures"
+      confidence: MEDIUM
+      short description: Broken authentication on admin route
+      remediation: Enforce authenticated session checks and server-side admin role verification before serving admin resources.
+      references: ["https://cwe.mitre.org/data/definitions/287.html"]
+
+  - id: patchzero.html.jinja-safe-filter
+    message: Jinja2 template disables auto-escaping with '| safe', risking cross-site scripting (XSS).
+    severity: HIGH
+    languages: [generic]
+    paths:
+      include:
+        - "*.html"
+        - "*.htm"
+        - "*.j2"
+        - "*.jinja"
+        - "*.jinja2"
+    pattern-regex: '\{\{[^}]*\|\s*safe\b[^}]*\}\}'
+    metadata:
+      cwe: "CWE-79"
+      owasp: "A05:2025-Injection"
+      confidence: HIGH
+      short description: Unescaped Jinja2 template output (| safe)
+      remediation: Remove the '| safe' filter so Jinja2 auto-escaping encodes HTML metacharacters.
+      references: ["https://cwe.mitre.org/data/definitions/79.html"]
+
+  - id: patchzero.python.hardcoded-secret
+    message: A credential-like value is assigned as a string literal; move secrets to managed configuration.
+    severity: HIGH
+    languages: [python]
+    patterns:
+      - pattern: $VAR = "$VALUE"
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i)^[A-Z0-9_]*(SECRET|API_KEY|SIGNING_KEY|SIGNING_SECRET|PASSWORD|PASSWD|AUTH_TOKEN|ACCESS_TOKEN|PRIVATE_KEY|TOKEN)[A-Z0-9_]*$
+      - metavariable-regex:
+          metavariable: $VALUE
+          regex: .{6,}
+    metadata:
+      cwe: "CWE-798"
+      owasp: "A07:2025-Authentication Failures"
+      confidence: MEDIUM
+      short description: Hardcoded credential or signing secret
+      remediation: Load secrets from environment variables or a secret manager without a static fallback and rotate exposed credentials.
+      references: ["https://cwe.mitre.org/data/definitions/798.html"]
+
+  - id: patchzero.python.path-traversal-join
+    message: User-controlled request input is joined into a filesystem path without containment validation.
+    severity: HIGH
+    languages: [python]
+    patterns:
+      - pattern-inside: |
+          @$BP.route(...)
+          def $FUNC(...):
+            ...
+      - pattern: |
+          $USER_INPUT = request.args.get(...)
+          ...
+          os.path.join($BASE, $USER_INPUT)
+      - pattern-not-inside: |
+          def $FUNC(...):
+            ...
+            is_relative_to(...)
+            ...
+      - pattern-not-inside: |
+          def $FUNC(...):
+            ...
+            commonpath(...)
+            ...
+      - pattern-not-inside: |
+          def $FUNC(...):
+            ...
+            secure_filename(...)
+            ...
+    metadata:
+      cwe: "CWE-22"
+      owasp: "A01:2025-Broken Access Control"
+      confidence: HIGH
+      short description: Unvalidated path join (path traversal)
+      remediation: Resolve the canonical base and target paths and verify target.is_relative_to(base) before reading files.
+      references: ["https://cwe.mitre.org/data/definitions/22.html"]
+
+  - id: patchzero.python.missing-csrf-post-route
+    message: Authenticated state-changing POST route handles form input without CSRF token validation.
+    severity: MEDIUM
+    languages: [python]
+    patterns:
+      - pattern: |
+          @$BP.route($PATH, methods=[..., "POST", ...])
+          def $FUNC(...):
+            ...
+            request.form.get(...)
+            ...
+      - pattern-inside: |
+          def $FUNC(...):
+            ...
+            <... session.get("user_id") ...>
+            ...
+      - pattern-not: |
+          @$BP.route($PATH, methods=[..., "POST", ...])
+          def $FUNC(...):
+            ...
+            csrf_token
+            ...
+      - pattern-not: |
+          @$BP.route($PATH, methods=[..., "POST", ...])
+          def $FUNC(...):
+            ...
+            validate_csrf(...)
+            ...
+    metadata:
+      cwe: "CWE-352"
+      owasp: "A01:2025-Broken Access Control"
+      confidence: MEDIUM
+      short description: Missing CSRF validation on authenticated POST route
+      remediation: Generate and validate a per-session CSRF token on all state-changing form submissions.
+      references: ["https://cwe.mitre.org/data/definitions/352.html"]
+
+  - id: patchzero.python.idor-unscoped-lookup
+    message: Object lookup route queries by primary key without filtering or verifying object ownership.
+    severity: HIGH
+    languages: [python]
+    patterns:
+      - pattern: |
+          @$BP.route($PATH)
+          def $FUNC($OBJ_ID):
+            ...
+            $CONN.execute($SQL, ($OBJ_ID,))
+            ...
+      - pattern-inside: |
+          def $FUNC($OBJ_ID):
+            ...
+            <... session.get("user_id") ...>
+            ...
+      - metavariable-regex:
+          metavariable: $SQL
+          regex: (?i).*WHERE\s+id\s*=\s*\?.*
+      - pattern-not: |
+          @$BP.route($PATH)
+          def $FUNC($OBJ_ID):
+            ...
+            owner_id
+            ...
+    metadata:
+      cwe: "CWE-639"
+      owasp: "A01:2025-Broken Access Control"
+      confidence: MEDIUM
+      short description: Potential IDOR via unscoped primary-key query
+      remediation: Scope object queries by owner_id = session['user_id'] or enforce explicit ownership authorization.
+      references: ["https://cwe.mitre.org/data/definitions/639.html"]
+
+  - id: patchzero.python.insecure-session-cookie
+    message: Flask session cookie flag is explicitly weakened, weakening cookie confidentiality or CSRF defense.
+    severity: MEDIUM
+    languages: [python]
+    pattern-either:
+      - pattern: $APP.config["SESSION_COOKIE_HTTPONLY"] = False
+      - pattern: $APP.config["SESSION_COOKIE_SECURE"] = False
+      - pattern: $APP.config["SESSION_COOKIE_SAMESITE"] = None
+    metadata:
+      cwe: "CWE-614"
+      owasp: "A02:2025-Security Misconfiguration"
+      confidence: HIGH
+      short description: Weak Flask session cookie configuration
+      remediation: Set SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', and SESSION_COOKIE_SECURE=True over HTTPS.
+      references: ["https://cwe.mitre.org/data/definitions/614.html", "https://cwe.mitre.org/data/definitions/1004.html"]
+
+  - id: patchzero.python.verbose-traceback-response
+    message: Full exception stack trace is returned in HTTP response payload.
+    severity: MEDIUM
+    languages: [python]
+    pattern: 'jsonify({..., $KEY: traceback.format_exc(), ...})'
+    metadata:
+      cwe: "CWE-209"
+      owasp: "A02:2025-Security Misconfiguration"
+      confidence: HIGH
+      short description: Verbose traceback exposed in response
+      remediation: Log stack traces server-side only and return a generic error payload to clients.
+      references: ["https://cwe.mitre.org/data/definitions/209.html"]
+
+  - id: patchzero.python.unrestricted-file-upload
+    message: Uploaded file is saved using an unsanitized client filename without extension allowlist or secure_filename.
+    severity: HIGH
+    languages: [python]
+    patterns:
+      - pattern: |
+          $UP = request.files.get(...)
+          ...
+          $UP.save(...)
+      - pattern-not-inside: |
+          def $FUNC(...):
+            ...
+            secure_filename(...)
+            ...
+    metadata:
+      cwe: "CWE-434"
+      owasp: "A06:2025-Insecure Design"
+      confidence: HIGH
+      short description: Unrestricted file upload without filename sanitization
+      remediation: Enforce an explicit extension allowlist, use werkzeug.utils.secure_filename(), and enforce size limits.
+      references: ["https://cwe.mitre.org/data/definitions/434.html"]
+
+  - id: patchzero.python.shell-true
+    message: Subprocess is invoked with shell=True; avoid shell interpretation of untrusted values.
+    severity: CRITICAL
+    languages: [python]
+    pattern: subprocess.$FUNC(..., shell=True, ...)
+    metadata:
+      cwe: "CWE-78"
+      owasp: "A05:2025-Injection"
+      confidence: HIGH
+      short description: Subprocess shell execution (shell=True)
+      remediation: Use a fixed executable and argument list with shell=False.
+      references: ["https://cwe.mitre.org/data/definitions/78.html"]
+
+  - id: patchzero.python.open-redirect
+    message: Redirect destination comes from request query parameter without host/path validation.
+    severity: MEDIUM
+    languages: [python]
+    patterns:
+      - pattern: |
+          $TARGET = request.args.get(...)
+          ...
+          return redirect($TARGET)
+      - pattern-not-inside: |
+          def $FUNC(...):
+            ...
+            urlparse(...)
+            ...
+      - pattern-not-inside: |
+          def $FUNC(...):
+            ...
+            url_for(...)
+            ...
+    metadata:
+      cwe: "CWE-601"
+      owasp: "A01:2025-Broken Access Control"
+      confidence: HIGH
+      short description: Open redirect via unvalidated query target
+      remediation: Validate redirect URLs against relative paths (empty scheme and netloc) or an explicit allowlist.
+      references: ["https://cwe.mitre.org/data/definitions/601.html"]
+
+  - id: patchzero.python.insecure-cors-reflection
+    message: Arbitrary request Origin is reflected into Access-Control-Allow-Origin with credentials enabled.
+    severity: MEDIUM
+    languages: [python]
+    pattern: |
+      $RESP.headers["Access-Control-Allow-Origin"] = $ORIGIN
+      $RESP.headers["Access-Control-Allow-Credentials"] = "true"
+    metadata:
+      cwe: "CWE-942"
+      owasp: "A02:2025-Security Misconfiguration"
+      confidence: HIGH
+      short description: Insecure CORS origin reflection with credentials
+      remediation: Validate Origin against an explicit trusted origin allowlist before emitting CORS headers.
+      references: ["https://cwe.mitre.org/data/definitions/942.html"]
+
+  - id: patchzero.python.missing-security-headers
+    message: Flask after_request hook returns response without setting defensive HTTP security headers.
+    severity: LOW
+    languages: [python]
+    patterns:
+      - pattern: |
+          @$APP.after_request
+          def $FUNC($RESP):
+            ...
+            return $RESP
+      - pattern-not: |
+          @$APP.after_request
+          def $FUNC($RESP):
+            ...
+            $RESP.headers["X-Content-Type-Options"] = ...
+            ...
+      - pattern-not: |
+          @$APP.after_request
+          def $FUNC($RESP):
+            ...
+            $RESP.headers["X-Frame-Options"] = ...
+            ...
+    metadata:
+      cwe: "CWE-693"
+      owasp: "A02:2025-Security Misconfiguration"
+      confidence: MEDIUM
+      short description: Missing HTTP security headers in after_request hook
+      remediation: Set X-Content-Type-Options, X-Frame-Options, Content-Security-Policy, and Referrer-Policy headers.
+      references: ["https://cwe.mitre.org/data/definitions/693.html"]
+
+  - id: patchzero.python.weak-password-hash
+    message: Weak unsalted MD5/SHA1 digest used; not suitable for password storage.
+    severity: HIGH
+    languages: [python]
+    pattern-either:
+      - pattern: hashlib.md5(...)
+      - pattern: hashlib.sha1(...)
+    metadata:
+      cwe: "CWE-916"
+      owasp: "A04:2025-Cryptographic Failures"
+      confidence: HIGH
+      short description: Weak unsalted hash for password storage
+      remediation: Use an adaptive salted password KDF such as werkzeug.security.generate_password_hash, Argon2, or bcrypt.
+      references: ["https://cwe.mitre.org/data/definitions/916.html"]
+
+  - id: patchzero.python.sensitive-data-in-log
+    message: Sensitive credential or password value is formatted into a log entry.
+    severity: MEDIUM
+    languages: [python]
+    pattern-regex: 'f["''][^\n]*(?:password|passwd|secret|token)\s*=\s*\{[^}]+\}'
+    metadata:
+      cwe: "CWE-532"
+      owasp: "A09:2025-Security Logging and Alerting Failures"
+      confidence: HIGH
+      short description: Plaintext password formatted into log entry
+      remediation: Redact passwords, secrets, and tokens (e.g., password=[REDACTED]) before writing logs.
+      references: ["https://cwe.mitre.org/data/definitions/532.html"]
+
+  - id: patchzero.generic.vulnerable-pinned-dependency
+    message: Manifest pins an outdated package version with known security vulnerabilities.
+    severity: MEDIUM
+    languages: [generic]
+    paths:
+      include:
+        - "*requirements*.txt"
+    pattern-regex: '^(Flask==2\.0\.1|Jinja2==2\.11\.3|urllib3==1\.26\.4|Werkzeug==2\.0\.1)\b'
+    metadata:
+      cwe: "CWE-1104"
+      owasp: "A03:2025-Software Supply Chain Failures"
+      confidence: HIGH
+      short description: Known vulnerable pinned dependency version
+      remediation: Upgrade pinned packages to supported patched releases and re-run regression tests.
+      references: ["https://cwe.mitre.org/data/definitions/1104.html"]

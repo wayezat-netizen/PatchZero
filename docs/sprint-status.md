@@ -15,6 +15,6 @@
 
 ## Other Workstreams (Out of Member 1 Scope)
 
-- Member 2 (Static Analysis & Findings): Not yet merged.
-- Member 3 (AI Agents, Patching & Verification): Not yet merged.
-- Member 4 (Dashboard UI, Intake, FastAPI & Release Integration): Not yet merged.
+- Member 2 (Static Analysis & Findings): Implemented locally; Semgrep/Bandit adapters, Python/HTML/JS rules, profiler, canonical finding normalizer, Web DAST (`app/analyzers/web_dast.py`), and coverage report are in `app/analyzers/` and `app/core/`.
+- Member 3 (AI Agents, Patching & Verification): Implemented locally; LangGraph state graph with live event/stage callbacks, replaceable LLM provider (`MockLLMProvider` with deterministic lab + general CWE diffs and `OpenAICompatibleLLMProvider`), Planner/Triage, bounded Red-Team lab verifier (16 lab probes), Blue-Team unified-diff patcher, disposable `PatchWorkspace` with persistent rollback, and generalized `PatchVerifier` (Lab + SAST re-scan + external pytest discovery) are in `app/agents/`, `app/core/patches/`, and `app/core/verification/`.
+- Member 4 (Dashboard UI, Intake, FastAPI & Release Integration): Implemented locally; safe ZIP/files/GitHub/URL/lab intake (`app/core/intake/`), SQLite store (`app/core/storage.py`), JSON/HTML reporting (`app/core/reporting/`), background `JobService` (`app/core/orchestrator/`), FastAPI `/api/v1` (`app/api/`, `app/main.py`), 9-screen Streamlit console (`app/ui/Home.py`) with configurable Scan Config, Patch Review (Apply/Verify/Regenerate/Reject), and Settings, plus setup/run scripts, `docs/api-contract.md`, and `docs/demo-runbook.md`.

@@ -96,9 +96,11 @@ SAMPLE_FILES_CONTENT: dict[str, str] = {
 
 
 def get_connection(db_path: Path | str) -> sqlite3.Connection:
-    """Open a SQLite connection with Row factory enabled."""
-    conn = sqlite3.connect(str(db_path))
+    """Open a SQLite connection with Row factory, foreign keys, and lock timeout enabled."""
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 

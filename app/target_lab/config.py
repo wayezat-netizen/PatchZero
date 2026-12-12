@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 BASE_LAB_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BASE_LAB_DIR.parents[1]
 DEFAULT_DB_PATH = BASE_LAB_DIR / "lab.db"
 SAMPLE_FILES_DIR = BASE_LAB_DIR / "sample_files"
 UPLOADS_DIR = BASE_LAB_DIR / "uploads"
@@ -48,9 +49,12 @@ class LabConfig:
         db_path: Path | str | None = None,
         lab_mode: bool | None = None,
     ) -> "LabConfig":
-        resolved_db = Path(
-            db_path or os.environ.get("PATCHZERO_LAB_DB_PATH", str(DEFAULT_DB_PATH))
-        )
+        raw_db = db_path or os.environ.get("PATCHZERO_LAB_DB_PATH")
+        if raw_db is None or str(raw_db).strip() == "":
+            resolved_db = DEFAULT_DB_PATH
+        else:
+            candidate = Path(raw_db)
+            resolved_db = (candidate if candidate.is_absolute() else (REPO_ROOT / candidate)).resolve()
         resolved_lab_mode = is_lab_mode_enabled(lab_mode)
         secret_key = os.environ.get(
             "PATCHZERO_FLASK_SECRET",

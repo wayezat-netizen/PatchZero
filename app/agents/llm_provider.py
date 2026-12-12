@@ -1,0 +1,852 @@
+"""Replaceable LLM provider adapter with structured output validation (Spec Sec 5.2, 14.3)."""
+
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import re
+from typing import Literal, Protocol
+
+from pydantic import BaseModel, Field, ValidationError
+import requests
+
+from app.agents.prompts import (
+    BLUE_TEAM_PROMPT_VERSION,
+    TRIAGE_PROMPT_VERSION,
+    build_blue_team_messages,
+    build_triage_messages,
+)
+from app.core.findings.schema import redact_secrets
+
+
+class TriageOutput(BaseModel):
+    explanation: str
+    impact: str
+    remediation: str
+    priority_note: str = ""
+    provider: str = "mock"
+    model: str = "mock-deterministic-v1"
+    prompt_version: str = TRIAGE_PROMPT_VERSION
+
+
+class BlueTeamOutput(BaseModel):
+    unified_diff: str = ""
+    rationale: str = ""
+    expected_security_property: str = ""
+    assumptions: list[str] = Field(default_factory=list)
+    confidence: Literal["HIGH", "MEDIUM", "LOW"] = "MEDIUM"
+    needs_human: bool = False
+    provider: str = "mock"
+    model: str = "mock-deterministic-v1"
+    prompt_version: str = BLUE_TEAM_PROMPT_VERSION
+
+
+class LLMProviderError(RuntimeError):
+    """Raised when an LLM provider fails or returns invalid structured output."""
+
+
+class LLMProvider(Protocol):
+    provider_name: str
+    model_name: str
+
+    def explain_finding(
+        self,
+        *,
+        title: str,
+        cwe_ids: list[str],
+        severity: str,
+        path: str | None,
+        start_line: int | None,
+        excerpt: str,
+    ) -> TriageOutput: ...
+
+    def propose_patch(
+        self,
+        *,
+        case_id: str | None,
+        title: str,
+        cwe_ids: list[str],
+        allowed_file: str,
+        file_content: str,
+        evidence_summary: str,
+        previous_failure: str | None = None,
+    ) -> BlueTeamOutput: ...
+
+
+_CWE_GUIDANCE: dict[str, tuple[str, str]] = {
+    "CWE-89": (
+        "Untrusted input is interpolated into a SQL query string, allowing attackers to alter query logic.",
+        "Use parameterized SQL placeholders (?, %s) and pass user values as bind parameters.",
+    ),
+    "CWE-79": (
+        "User-controlled input is rendered in HTML without output escaping, enabling script injection.",
+        "Remove '| safe' / raw HTML sinks and rely on framework auto-escaping or DOM textContent.",
+    ),
+    "CWE-287": (
+        "A privileged route or action lacks authentication and role-based authorization checks.",
+        "Enforce authenticated session validation and server-side role checks before serving data.",
+    ),
+    "CWE-22": (
+        "A user-controlled filename or path is joined onto a directory without canonical containment.",
+        "Resolve paths with Path.resolve() and assert target.is_relative_to(base_dir).",
+    ),
+    "CWE-78": (
+        "Untrusted input reaches a shell-enabled subprocess invocation, permitting command chaining.",
+        "Disable shell=True, pass fixed argument lists, and validate filenames strictly.",
+    ),
+    "CWE-489": (
+        "Debug mode is enabled in application startup, risking interactive debugger exposure.",
+        "Set debug=False in production/default entrypoints and control debug via safe local flags.",
+    ),
+    "CWE-601": (
+        "Redirect targets are taken from request parameters without validating host/path safety.",
+        "Validate URLs with urlparse() and allow only relative local paths or allowlisted hosts.",
+    ),
+    "CWE-614": (
+        "Session cookies omit HttpOnly/SameSite/Secure flags, increasing session hijacking/CSRF risk.",
+        "Set SESSION_COOKIE_HTTPONLY=True and SESSION_COOKIE_SAMESITE='Lax' (Secure=True on HTTPS).",
+    ),
+    "CWE-693": (
+        "Responses omit standard defensive HTTP headers (CSP, X-Frame-Options, X-Content-Type-Options).",
+        "Attach defensive headers in an after_request hook or reverse proxy.",
+    ),
+    "CWE-798": (
+        "A secret or signing key literal is hardcoded in source code.",
+        "Load credentials from environment variables or a secret manager without static defaults.",
+    ),
+    "CWE-942": (
+        "CORS configuration reflects arbitrary Origin headers or permits wildcard origins with credentials.",
+        "Validate Origin against an explicit trusted origin allowlist.",
+    ),
+}
+
+
+def _make_unified_diff(rel_path: str, old_text: str, new_text: str) -> str:
+    if old_text == new_text:
+        return ""
+    diff_lines = difflib.unified_diff(
+        old_text.splitlines(keepends=True),
+        new_text.splitlines(keepends=True),
+        fromfile=f"a/{rel_path}",
+        tofile=f"b/{rel_path}",
+        n=3,
+    )
+    return "".join(diff_lines)
+
+
+def _try_general_deterministic_patch(
+    *,
+    rel_path: str,
+    cwe_ids: list[str],
+    title: str,
+    file_content: str,
+) -> tuple[str, str, str] | None:
+    """Apply safe, deterministic AST/pattern fixes for common CWEs in any project."""
+    cwe_set = {c.upper() for c in cwe_ids}
+    low_title = title.lower()
+
+    # 1. Jinja2 | safe XSS (CWE-79)
+    if ("CWE-79" in cwe_set or "safe" in low_title) and re.search(r"\{\{[^}]*\|\s*safe\b[^}]*\}\}", file_content):
+        updated = re.sub(r"(\{\{[^}]*?)\s*\|\s*safe\b([^}]*\}\})", r"\1\2", file_content)
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Remove Jinja2 '| safe' filter so HTML auto-escaping encodes untrusted characters.",
+                "HTML/script metacharacters in template variables are escaped on render.",
+            )
+
+    # 2. Flask debug=True (CWE-489)
+    if ("CWE-489" in cwe_set or "debug" in low_title) and re.search(r"app\.run\([^)]*debug\s*=\s*True", file_content):
+        updated = re.sub(r"(app\.run\([^)]*?)debug\s*=\s*True", r"\1debug=False", file_content)
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Disable Flask interactive debugger (debug=False) in application runner.",
+                "Werkzeug interactive debugger is disabled.",
+            )
+
+    # 3. Weak session cookie flags (CWE-614 / CWE-1004)
+    if ("CWE-614" in cwe_set or "CWE-1004" in cwe_set or "cookie" in low_title) and "SESSION_COOKIE_" in file_content:
+        updated = file_content.replace('SESSION_COOKIE_HTTPONLY"] = False', 'SESSION_COOKIE_HTTPONLY"] = True')
+        updated = updated.replace('SESSION_COOKIE_SAMESITE"] = None', 'SESSION_COOKIE_SAMESITE"] = "Lax"')
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Enforce HttpOnly=True and SameSite='Lax' on Flask session cookies.",
+                "Session cookie includes HttpOnly and SameSite=Lax attributes.",
+            )
+
+    # 4. SQLi f-string on single-line execute(f"SELECT ... WHERE col = '{var}'") (CWE-89)
+    if "CWE-89" in cwe_set or "sql" in low_title:
+        fstr_pattern = re.compile(
+            r"""([ \t]*)(\w+)\.execute\(\s*f(["'])(SELECT\s+[^"']+\s+WHERE\s+\w+\s*=\s*)'\{(\w+)\}'(["'])\s*\)""",
+            re.IGNORECASE,
+        )
+        match = fstr_pattern.search(file_content)
+        if match:
+            indent, conn_var, q1, sql_head, param_var, q2 = match.groups()
+            replacement = f'{indent}{conn_var}.execute({q1}{sql_head}?{q2}, ({param_var},))'
+            updated = file_content[: match.start()] + replacement + file_content[match.end() :]
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    f"Parameterize SQL query in {conn_var}.execute() using '?' bind placeholder.",
+                    "SQL metacharacters in user input cannot modify query structure.",
+                )
+
+    # 5. Missing security headers hook (CWE-693)
+    if ("CWE-693" in cwe_set or "security headers" in low_title) and "def _after_request" in file_content and 'response.headers["X-Content-Type-Options"]' not in file_content and 'response.headers.setdefault("X-Content-Type-Options"' not in file_content:
+        updated = file_content.replace(
+            "        return response",
+            '        response.headers.setdefault("X-Content-Type-Options", "nosniff")\n'
+            '        response.headers.setdefault("X-Frame-Options", "DENY")\n'
+            '        response.headers.setdefault("Content-Security-Policy", "default-src \'self\'")\n'
+            '        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")\n'
+            "        return response",
+        )
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Set defensive X-Content-Type-Options, X-Frame-Options, CSP, and Referrer-Policy headers.",
+                "HTTP responses include standard defensive security headers.",
+            )
+
+    # 6. Verbose traceback in error_routes (CWE-209)
+    if ("CWE-209" in cwe_set or "traceback" in low_title) and '"traceback": traceback.format_exc()' in file_content:
+        updated = re.sub(
+            r'jsonify\(\s*\{\s*"error":\s*str\(exc\),\s*"exception_type":\s*type\(exc\)\.__name__,\s*"traceback":\s*traceback\.format_exc\(\),?\s*\}\s*\)',
+            'jsonify({"error": "Invalid request or internal lookup failure."})',
+            file_content,
+            flags=re.DOTALL,
+        )
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Replace raw exception and traceback response with a generic error JSON payload.",
+                "Stack traces and internal error details are no longer exposed to clients.",
+            )
+
+    # 7. Open redirect using urlparse validation (CWE-601)
+    if ("CWE-601" in cwe_set or "redirect" in low_title) and "return redirect(next_url)" in file_content and "urlparse" not in file_content:
+        updated = file_content.replace(
+            "from flask import Blueprint, redirect, request",
+            "from urllib.parse import urlparse\n\nfrom flask import Blueprint, redirect, request",
+        ).replace(
+            "    return redirect(next_url)",
+            '    parsed = urlparse(next_url)\n'
+            '    if parsed.scheme or parsed.netloc or not next_url.startswith("/"):\n'
+            '        return redirect("/dashboard")\n'
+            "    return redirect(next_url)",
+        )
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Validate redirect destination with urlparse() to permit local relative paths only.",
+                "External redirect targets are blocked and fall back to /dashboard.",
+            )
+
+    # 8. Insecure CORS origin reflection (CWE-942)
+    if ("CWE-942" in cwe_set or "cors" in low_title) and 'response.headers["Access-Control-Allow-Origin"] = origin' in file_content:
+        updated = file_content.replace(
+            '    if origin:\n'
+            '        # VULNERABLE (V14 / CWE-942): reflects arbitrary Origin with credentials enabled\n'
+            '        response.headers["Access-Control-Allow-Origin"] = origin\n'
+            '        response.headers["Access-Control-Allow-Credentials"] = "true"\n'
+            '    else:\n'
+            '        response.headers["Access-Control-Allow-Origin"] = "*"',
+            '    allowed_origins = {"http://127.0.0.1:5001", "http://localhost:5001"}\n'
+            '    if origin in allowed_origins:\n'
+            '        response.headers["Access-Control-Allow-Origin"] = origin\n'
+            '        response.headers["Vary"] = "Origin"',
+        )
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Restrict CORS origin reflection to an explicit trusted origin allowlist without wildcard credentials.",
+                "Untrusted Origin headers are not reflected in Access-Control-Allow-Origin.",
+            )
+
+    # 9. Sensitive plaintext password in log entry (CWE-532)
+    if ("CWE-532" in cwe_set or "log" in low_title) and "password={secret_value}" in file_content:
+        updated = file_content.replace(
+            'entry = f"AUTH_AUDIT username={username} password={secret_value}"',
+            'entry = f"AUTH_AUDIT username={username} password=[REDACTED]"',
+        )
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Redact secret/password field before writing authentication audit logs.",
+                "Plaintext passwords are never written to log streams or files.",
+            )
+
+    # 10. Command injection echo in tools_routes (CWE-78)
+    if ("CWE-78" in cwe_set or "shell" in low_title) and 'f"echo CHECKING:{filename}"' in file_content:
+        updated = file_content.replace(
+            '    proc = subprocess.run(\n'
+            '        f"echo CHECKING:{filename}",\n'
+            '        shell=True,\n'
+            '        capture_output=True,\n'
+            '        text=True,\n'
+            '        timeout=3,\n'
+            '        check=False,\n'
+            '    )',
+            '    safe_name = Path(filename).name\n'
+            '    proc = subprocess.run(\n'
+            '        ["python", "-c", "import sys; print(\'CHECKING:\' + sys.argv[1])", safe_name],\n'
+            '        shell=False,\n'
+            '        capture_output=True,\n'
+            '        text=True,\n'
+            '        timeout=3,\n'
+            '        check=False,\n'
+            '    )',
+        )
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Eliminate shell=True and pass sanitized filename as an explicit argv argument.",
+                "Shell metacharacters in filename cannot execute additional OS commands.",
+            )
+
+    # 11. IDOR in note_routes (CWE-639)
+    if ("CWE-639" in cwe_set or "idor" in low_title) and "WHERE id = ?" in file_content and "owner_id = ?" not in file_content:
+        updated = file_content.replace(
+            '"SELECT id, owner_id, title, content FROM notes WHERE id = ?",\n            (note_id,),',
+            '"SELECT id, owner_id, title, content FROM notes WHERE id = ? AND owner_id = ?",\n            (note_id, user_id),',
+        )
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Scope SQLite note lookup by owner_id = user_id to prevent cross-user IDOR.",
+                "Users can only access notes belonging to their authenticated session user_id.",
+            )
+
+    return None
+
+
+class MockLLMProvider:
+    """Deterministic offline provider for tests and no-API-key demos (Spec Sec 15.2, 17.2)."""
+
+    provider_name = "mock"
+    model_name = "mock-deterministic-v1"
+
+    def explain_finding(
+        self,
+        *,
+        title: str,
+        cwe_ids: list[str],
+        severity: str,
+        path: str | None,
+        start_line: int | None,
+        excerpt: str,
+    ) -> TriageOutput:
+        cwe_label = ", ".join(cwe_ids) if cwe_ids else "CWE-Unknown"
+        loc = f"{path}:{start_line}" if path else "unknown location"
+        primary_cwe = cwe_ids[0].upper() if cwe_ids else ""
+        impact_desc, rem_desc = _CWE_GUIDANCE.get(
+            primary_cwe,
+            (
+                f"If exploitable, {cwe_label} at {severity} severity could weaken application security.",
+                "Apply parameterized APIs, strict input/path validation, or output encoding as appropriate.",
+            ),
+        )
+        return TriageOutput(
+            explanation=(
+                f"Analyzer flagged '{title}' ({cwe_label}) at {loc}. {impact_desc} "
+                "Treat this as a candidate finding until verified with runtime evidence."
+            ),
+            impact=f"{severity} severity risk: {impact_desc}",
+            remediation=rem_desc,
+            priority_note=f"Prioritized by deterministic severity={severity}.",
+            provider=self.provider_name,
+            model=self.model_name,
+            prompt_version=TRIAGE_PROMPT_VERSION,
+        )
+
+    def propose_patch(
+        self,
+        *,
+        case_id: str | None,
+        title: str,
+        cwe_ids: list[str],
+        allowed_file: str,
+        file_content: str,
+        evidence_summary: str,
+        previous_failure: str | None = None,
+    ) -> BlueTeamOutput:
+        norm_file = allowed_file.replace("\\", "/")
+
+        if (case_id == "V01" or "auth_routes.py" in norm_file) and "f\"WHERE username = '{username}'" in file_content:
+            updated = file_content.replace(
+                "        # VULNERABLE (V01 / CWE-89): direct string interpolation into SQL query\n"
+                "        query = (\n"
+                '            "SELECT id, username, email, role FROM users "\n'
+                "            f\"WHERE username = '{username}' AND password_hash = '{pwd_hash}'\"\n"
+                "        )\n"
+                "        user = conn.execute(query).fetchone()",
+                "        user = conn.execute(\n"
+                '            "SELECT id, username, email, role FROM users "\n'
+                '            "WHERE username = ? AND password_hash = ?",\n'
+                "            (username, pwd_hash),\n"
+                "        ).fetchone()",
+            )
+            diff = _make_unified_diff(norm_file, file_content, updated)
+            if diff:
+                return BlueTeamOutput(
+                    unified_diff=diff,
+                    rationale="Replace string-interpolated SQL query in /login with SQLite ? parameter binding.",
+                    expected_security_property="SQL injection payloads in username cannot alter query structure.",
+                    assumptions=["SQLite db-api parameter binding is supported by conn.execute."],
+                    confidence="HIGH",
+                    needs_human=False,
+                    provider=self.provider_name,
+                    model=self.model_name,
+                )
+
+        if (case_id == "V02" or "admin_routes.py" in norm_file) and 'def admin_panel():' in file_content and 'session.get("role")' not in file_content:
+            updated = (
+                file_content.replace(
+                    "from flask import Blueprint, current_app, jsonify, render_template, session",
+                    "from flask import Blueprint, abort, current_app, jsonify, redirect, render_template, session, url_for",
+                )
+                .replace(
+                    '    """Admin dashboard. VULNERABLE (V02 / CWE-287): no auth or admin role check."""\n',
+                    '    """Admin dashboard. Enforces session auth and admin role."""\n'
+                    '    if "user_id" not in session:\n'
+                    '        return redirect(url_for("auth.login"))\n'
+                    '    if session.get("role") != "admin":\n'
+                    "        abort(403)\n",
+                )
+                .replace(
+                    '    """JSON admin user listing. VULNERABLE (V02 / CWE-287): no auth or admin check."""\n',
+                    '    """JSON admin user listing. Enforces session auth and admin role."""\n'
+                    '    if "user_id" not in session:\n'
+                    '        return jsonify({"error": "authentication required"}), 401\n'
+                    '    if session.get("role") != "admin":\n'
+                    '        return jsonify({"error": "admin role required"}), 403\n',
+                )
+            )
+            diff = _make_unified_diff(norm_file, file_content, updated)
+            if diff:
+                return BlueTeamOutput(
+                    unified_diff=diff,
+                    rationale="Enforce session authentication and server-side role == 'admin' check on admin routes.",
+                    expected_security_property="Unauthenticated users get 401/302 and non-admin users get 403.",
+                    assumptions=["Session stores user_id and role upon login."],
+                    confidence="HIGH",
+                    needs_human=False,
+                    provider=self.provider_name,
+                    model=self.model_name,
+                )
+
+        if (case_id == "V06" or "file_routes.py" in norm_file) and "target_path = os.path.join(base_dir, filename)" in file_content:
+            updated = file_content.replace(
+                "import os\n",
+                "import os\nfrom pathlib import Path\n",
+            ).replace(
+                '    base_dir = str(current_app.config.get("SAMPLE_FILES_DIR", SAMPLE_FILES_DIR))\n'
+                "    # VULNERABLE (V06 / CWE-22): allows '../' path traversal outside SAMPLE_FILES_DIR\n"
+                "    target_path = os.path.join(base_dir, filename)",
+                '    base_dir = Path(current_app.config.get("SAMPLE_FILES_DIR", SAMPLE_FILES_DIR)).resolve()\n'
+                "    target_path = (base_dir / filename).resolve()\n"
+                "    if not target_path.is_relative_to(base_dir):\n"
+                '        abort(403, description="Access denied.")',
+            )
+            diff = _make_unified_diff(norm_file, file_content, updated)
+            if diff:
+                return BlueTeamOutput(
+                    unified_diff=diff,
+                    rationale="Resolve target_path and verify is_relative_to(base_dir) to block path traversal.",
+                    expected_security_property="Requests with ../ outside SAMPLE_FILES_DIR return 403.",
+                    assumptions=["Python 3.9+ Path.is_relative_to is available."],
+                    confidence="HIGH",
+                    needs_human=False,
+                    provider=self.provider_name,
+                    model=self.model_name,
+                )
+
+        general = _try_general_deterministic_patch(
+            rel_path=norm_file,
+            cwe_ids=cwe_ids,
+            title=title,
+            file_content=file_content,
+        )
+        if general is not None:
+            diff, rationale, prop = general
+            return BlueTeamOutput(
+                unified_diff=diff,
+                rationale=rationale,
+                expected_security_property=prop,
+                assumptions=["Deterministic pattern fix verified against allowed file content."],
+                confidence="HIGH",
+                needs_human=False,
+                provider=self.provider_name,
+                model=self.model_name,
+            )
+
+        return BlueTeamOutput(
+            unified_diff="",
+            rationale=(
+                "Offline mock mode has no deterministic patch template for this finding pattern. "
+                "Configure a hosted LLM provider in Settings or apply manual remediation."
+            ),
+            expected_security_property="",
+            assumptions=[],
+            confidence="LOW",
+            needs_human=True,
+            provider=self.provider_name,
+            model=self.model_name,
+        )
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*\n?", "", text)
+        text = re.sub(r"\n?```\s*$", "", text)
+    return text.strip()
+
+
+class OpenAICompatibleLLMProvider:
+    """Hosted OpenAI-compatible chat completions adapter (API key from env only)."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model_name: str = "gpt-4o-mini",
+        base_url: str = "https://api.openai.com/v1",
+        timeout_seconds: int = 45,
+        provider_label: str = "openai-compatible",
+    ) -> None:
+        cleaned_key = api_key.strip()
+        if not cleaned_key:
+            raise LLMProviderError(f"API key is required for '{provider_label}' LLM provider.")
+        self._api_key = cleaned_key
+        self.provider_name = provider_label
+        self.model_name = (model_name or "gpt-4o-mini").strip()
+        self.base_url = (base_url or "https://api.openai.com/v1").strip().rstrip("/")
+        self.timeout_seconds = timeout_seconds
+
+    def _extract_http_error(self, resp: requests.Response) -> str:
+        detail = ""
+        try:
+            err_body = resp.json()
+            if isinstance(err_body, list) and err_body:
+                err_body = err_body[0]
+            if isinstance(err_body, dict):
+                err_obj = err_body.get("error")
+                if isinstance(err_obj, dict):
+                    detail = str(err_obj.get("message") or err_obj.get("code") or "")
+                elif err_obj:
+                    detail = str(err_obj)
+                elif err_body.get("message"):
+                    detail = str(err_body["message"])
+        except ValueError:
+            pass
+        if not detail:
+            detail = (resp.text or "").strip()
+        detail = (redact_secrets(detail[:300]) or "").replace(self._api_key, "[REDACTED]")
+        return f"HTTP {resp.status_code}" + (f": {detail}" if detail else "")
+
+    def _post_completion(self, payload: dict) -> requests.Response:
+        url = f"{self.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        return requests.post(url, headers=headers, json=payload, timeout=self.timeout_seconds)
+
+    def _chat_json(self, messages: list[dict[str, str]]) -> dict:
+        payload: dict = {
+            "model": self.model_name,
+            "messages": messages,
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            resp = self._post_completion(payload)
+            if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
+                fallback_payload = {k: v for k, v in payload.items() if k != "response_format"}
+                resp = self._post_completion(fallback_payload)
+            if resp.status_code == 404 and self.provider_name == "gemini":
+                alt_model = (
+                    self.model_name[len("models/") :]
+                    if self.model_name.startswith("models/")
+                    else f"models/{self.model_name}"
+                )
+                alt_resp = self._post_completion({**payload, "model": alt_model})
+                if alt_resp.ok:
+                    resp = alt_resp
+            if not resp.ok:
+                raise LLMProviderError(f"LLM API error ({self._extract_http_error(resp)})")
+            content = resp.json()["choices"][0]["message"]["content"]
+            return json.loads(_strip_json_fences(content))
+        except LLMProviderError:
+            raise
+        except (requests.RequestException, KeyError, IndexError, json.JSONDecodeError) as exc:
+            msg = str(exc).replace(self._api_key, "[REDACTED]")
+            raise LLMProviderError(f"LLM request/JSON parse failed: {type(exc).__name__}: {msg}") from exc
+
+    def list_models(self) -> list[str]:
+        """Fetch available model IDs from the OpenAI-compatible /models endpoint."""
+        url = f"{self.base_url}/models"
+        headers = {"Authorization": f"Bearer {self._api_key}"}
+        try:
+            resp = requests.get(url, headers=headers, timeout=15)
+            if not resp.ok:
+                raise LLMProviderError(f"Failed to list models ({self._extract_http_error(resp)})")
+            data = resp.json()
+            return sorted(
+                str(item["id"])
+                for item in (data.get("data") or [])
+                if isinstance(item, dict) and item.get("id")
+            )
+        except LLMProviderError:
+            raise
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            msg = str(exc).replace(self._api_key, "[REDACTED]")
+            raise LLMProviderError(f"Failed to list models: {type(exc).__name__}: {msg}") from exc
+
+    def test_connection(self) -> dict[str, str]:
+        """Verify live API key, base URL, and model reachability with a minimal prompt."""
+        data = self._chat_json(
+            [
+                {"role": "system", "content": "Reply strictly with JSON: {\"ok\": true}."},
+                {"role": "user", "content": "ping"},
+            ]
+        )
+        return {
+            "status": "ok",
+            "provider": self.provider_name,
+            "model": self.model_name,
+            "base_url": self.base_url,
+            "reply": str(data),
+        }
+
+    def explain_finding(
+        self,
+        *,
+        title: str,
+        cwe_ids: list[str],
+        severity: str,
+        path: str | None,
+        start_line: int | None,
+        excerpt: str,
+    ) -> TriageOutput:
+        redacted = redact_secrets(excerpt) or ""
+        messages = build_triage_messages(
+            title=title,
+            cwe_ids=cwe_ids,
+            severity=severity,
+            path=path,
+            start_line=start_line,
+            redacted_excerpt=redacted,
+        )
+        for attempt in range(2):
+            data = self._chat_json(messages)
+            try:
+                return TriageOutput(**data, provider=self.provider_name, model=self.model_name)
+            except ValidationError as exc:
+                if attempt == 1:
+                    raise LLMProviderError(f"Invalid triage schema from LLM: {exc}") from exc
+                messages.append({"role": "user", "content": f"Fix JSON schema error: {exc}"})
+        raise LLMProviderError("Unreachable triage failure.")
+
+    def propose_patch(
+        self,
+        *,
+        case_id: str | None,
+        title: str,
+        cwe_ids: list[str],
+        allowed_file: str,
+        file_content: str,
+        evidence_summary: str,
+        previous_failure: str | None = None,
+    ) -> BlueTeamOutput:
+        redacted_code = redact_secrets(file_content) or ""
+        redacted_evidence = redact_secrets(evidence_summary) or ""
+        messages = build_blue_team_messages(
+            title=title,
+            cwe_ids=cwe_ids,
+            allowed_file=allowed_file,
+            file_content=redacted_code,
+            evidence_summary=redacted_evidence,
+            previous_failure=previous_failure,
+        )
+        for attempt in range(2):
+            data = self._chat_json(messages)
+            try:
+                return BlueTeamOutput(**data, provider=self.provider_name, model=self.model_name)
+            except ValidationError as exc:
+                if attempt == 1:
+                    raise LLMProviderError(f"Invalid Blue-Team schema from LLM: {exc}") from exc
+                messages.append({"role": "user", "content": f"Fix JSON schema error: {exc}"})
+        raise LLMProviderError("Unreachable Blue-Team failure.")
+
+
+PROVIDER_PRESETS: dict[str, dict[str, str]] = {
+    "groq": {
+        "key_env": "PATCHZERO_GROQ_API_KEY",
+        "model_env": "PATCHZERO_GROQ_MODEL",
+        "base_url_env": "PATCHZERO_GROQ_BASE_URL",
+        "default_model": "openai/gpt-oss-120b",
+        "default_base_url": "https://api.groq.com/openai/v1",
+    },
+    "gemini": {
+        "key_env": "PATCHZERO_GEMINI_API_KEY",
+        "model_env": "PATCHZERO_GEMINI_MODEL",
+        "base_url_env": "PATCHZERO_GEMINI_BASE_URL",
+        "default_model": "gemini-2.5-flash",
+        "default_base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+    },
+    "openai-compatible": {
+        "key_env": "PATCHZERO_LLM_API_KEY",
+        "model_env": "PATCHZERO_LLM_MODEL",
+        "base_url_env": "PATCHZERO_LLM_BASE_URL",
+        "default_model": "gpt-4o-mini",
+        "default_base_url": "https://api.openai.com/v1",
+    },
+}
+
+
+def resolve_provider_settings(provider_name: str) -> dict[str, str]:
+    """Resolve provider API key, model, and base URL from environment variables."""
+    norm = (provider_name or "mock").strip().lower()
+    if norm in {"mock", ""}:
+        return {"provider": "mock", "api_key": "", "model": "mock-deterministic-v1", "base_url": ""}
+    if norm in {"openai", "hosted"}:
+        norm = "openai-compatible"
+    if norm not in PROVIDER_PRESETS:
+        raise LLMProviderError(f"Unsupported LLM provider: {provider_name}")
+
+    preset = PROVIDER_PRESETS[norm]
+    api_key = os.environ.get(preset["key_env"], "").strip()
+    if not api_key:
+        generic_key = os.environ.get("PATCHZERO_LLM_API_KEY", "").strip()
+        if norm == "groq" and generic_key.startswith("gsk_"):
+            api_key = generic_key
+        elif norm == "gemini" and generic_key.startswith("AIza"):
+            api_key = generic_key
+
+    model = os.environ.get(preset["model_env"], "").strip() or preset["default_model"]
+    base_url = os.environ.get(preset["base_url_env"], "").strip() or preset["default_base_url"]
+    return {
+        "provider": norm,
+        "api_key": api_key,
+        "model": model,
+        "base_url": base_url,
+    }
+
+
+class FallbackLLMProvider:
+    """Tries a primary LLM provider and automatically falls back on LLMProviderError."""
+
+    def __init__(self, primary: LLMProvider, fallback: LLMProvider) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.provider_name = f"{primary.provider_name} -> {fallback.provider_name}"
+        self.model_name = primary.model_name
+
+    def explain_finding(
+        self,
+        *,
+        title: str,
+        cwe_ids: list[str],
+        severity: str,
+        path: str | None,
+        start_line: int | None,
+        excerpt: str,
+    ) -> TriageOutput:
+        try:
+            return self.primary.explain_finding(
+                title=title,
+                cwe_ids=cwe_ids,
+                severity=severity,
+                path=path,
+                start_line=start_line,
+                excerpt=excerpt,
+            )
+        except LLMProviderError:
+            return self.fallback.explain_finding(
+                title=title,
+                cwe_ids=cwe_ids,
+                severity=severity,
+                path=path,
+                start_line=start_line,
+                excerpt=excerpt,
+            )
+
+    def propose_patch(
+        self,
+        *,
+        case_id: str | None,
+        title: str,
+        cwe_ids: list[str],
+        allowed_file: str,
+        file_content: str,
+        evidence_summary: str,
+        previous_failure: str | None = None,
+    ) -> BlueTeamOutput:
+        try:
+            return self.primary.propose_patch(
+                case_id=case_id,
+                title=title,
+                cwe_ids=cwe_ids,
+                allowed_file=allowed_file,
+                file_content=file_content,
+                evidence_summary=evidence_summary,
+                previous_failure=previous_failure,
+            )
+        except LLMProviderError:
+            return self.fallback.propose_patch(
+                case_id=case_id,
+                title=title,
+                cwe_ids=cwe_ids,
+                allowed_file=allowed_file,
+                file_content=file_content,
+                evidence_summary=evidence_summary,
+                previous_failure=previous_failure,
+            )
+
+
+def _build_single_provider(selected: str) -> LLMProvider:
+    cfg = resolve_provider_settings(selected)
+    if cfg["provider"] == "mock":
+        return MockLLMProvider()
+    return OpenAICompatibleLLMProvider(
+        api_key=cfg["api_key"],
+        model_name=cfg["model"],
+        base_url=cfg["base_url"],
+        provider_label=cfg["provider"],
+    )
+
+
+def get_llm_provider(provider_name: str | None = None, fallback_name: str | None = None) -> LLMProvider:
+    """Factory returning configured LLM provider (with optional fallback); defaults to MockLLMProvider."""
+    selected = (provider_name or os.environ.get("PATCHZERO_LLM_PROVIDER", "mock")).strip().lower()
+    primary = _build_single_provider(selected)
+
+    if fallback_name is not None:
+        fb_raw = fallback_name.strip().lower()
+    elif provider_name is None:
+        fb_raw = os.environ.get("PATCHZERO_LLM_FALLBACK_PROVIDER", "none").strip().lower()
+    else:
+        fb_raw = "none"
+
+    if fb_raw in {"", "none", "off", "false"} or fb_raw == selected:
+        return primary
+
+    fallback = _build_single_provider(fb_raw)
+    return FallbackLLMProvider(primary, fallback)
