@@ -23,6 +23,10 @@ PatchZero is an AI-assisted developer security platform prototype built per the 
 .\.venv\Scripts\python.exe -m app.target_lab.app
 ```
 
+## PatchZeroHub integration
+
+Use the [PatchZeroHub API setup guide](docs/HUB_API.md) to connect the Hub's Fix Review screen to the standalone patch suggestion service.
+
 ## Platform Capabilities Implemented
 
 - **Target Lab & Benchmark (`app/target_lab/`, `app/data/benchmark/`)**: Flask + SQLite portal with 18 isolated vulnerability cases (`V01`–`V18`), deterministic reset CLI (`python -m app.target_lab.reset`), normal-feature regression suite, and bounded security proofs.
