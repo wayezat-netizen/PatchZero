@@ -41,6 +41,10 @@ class HubAPIContractTests(unittest.TestCase):
             self.assertEqual(request.url.path, '/v1/chat/completions')
             body = json.loads(request.content)
             self.assertNotIn('tools', body)
+            self.assertEqual(body['response_format']['type'], 'json_schema')
+            schema = body['response_format']['json_schema']['schema']
+            self.assertEqual(set(schema['required']), {'proposedReplacement', 'explanation'})
+            self.assertFalse(schema['additionalProperties'])
             passed = json.loads(body['messages'][-1]['content'])
             self.assertEqual(passed['excerpt'], FIXTURE['excerpt'])
             self.assertNotIn('sourceVersionHash', passed)

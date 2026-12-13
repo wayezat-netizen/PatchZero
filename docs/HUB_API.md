@@ -19,7 +19,7 @@ PATCHZERO_HUB_MODEL_ID=patchzero-coder
 PATCHZERO_HUB_MODEL_API_KEY=
 ```
 
-Set the model ID to the exact alias your server exposes. Set the model API key only if that server requires one. Use a private, approved model endpoint because the model receives code excerpts.
+Set the model ID to the exact alias your server exposes. The model endpoint needs to support JSON schema responses. Set the model API key only if that server requires one. Use a private, approved model endpoint because the model receives code excerpts.
 
 ```powershell
 python -m uvicorn app.hub_api:app --host 127.0.0.1 --port 8765
