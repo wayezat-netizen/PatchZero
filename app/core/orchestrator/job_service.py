@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import io
 import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
 import threading
 from typing import Any
 from uuid import uuid4
+import zipfile
 
 from app.agents.blue_team import propose_patch_for_finding
 from app.agents.graph import build_patchzero_graph
@@ -474,7 +480,7 @@ class JobService:
         job = self.store.get_job(finding["job_id"])
         effective_scope = scope or (job["scope_json"] if job else {"lab_mode": True, "target_url": "testclient"})
         flask_client = None
-        if str(effective_scope.get("target_url", "testclient")) == "testclient":
+        if effective_scope.get("lab_mode") and effective_scope.get("target_url") == "testclient":
             flask_client = self._create_isolated_lab_client(finding["job_id"])
         result = verify_finding_in_lab(finding, scope=effective_scope, flask_client=flask_client)
         finding["status"] = result.status
@@ -691,6 +697,437 @@ class JobService:
             )
         )
         return {"patch_id": patch_id, "status": "ROLLED_BACK", "snapshot": snap_id}
+
+    def read_workspace_file(self, job_id: str, rel_path: str) -> str:
+        """Safely read a file from the job's active disposable workspace (or original snapshot)."""
+        job = self.store.get_job(job_id)
+        if job is None:
+            raise KeyError(f"Unknown job_id: {job_id}")
+        project = self.store.get_project(job["project_id"])
+        if project is None:
+            raise KeyError("Associated project not found.")
+        base_root = Path(job.get("workspace_root") or project["original_snapshot"]).resolve()
+        target = (base_root / rel_path.replace("\\", "/")).resolve()
+        if not target.is_relative_to(base_root) or not target.is_file():
+            raise FileNotFoundError(f"File '{rel_path}' not found in workspace.")
+        return target.read_text(encoding="utf-8", errors="replace")
+
+    def rescan_workspace(self, job_id: str, *, timeout_seconds: int = 60) -> dict[str, Any]:
+        """Run a fresh static scan against a job's patched disposable workspace as a follow-up job."""
+        prev_job = self.store.get_job(job_id)
+        if prev_job is None:
+            raise KeyError(f"Unknown job_id: {job_id}")
+        project = self.store.get_project(prev_job["project_id"])
+        if project is None:
+            raise KeyError("Associated project not found.")
+        ws_root_str = prev_job.get("workspace_root")
+        if not ws_root_str or not Path(ws_root_str).is_dir():
+            raise ValueError("No patched disposable workspace exists for this job yet. Apply a patch first.")
+
+        ws_root = Path(ws_root_str).resolve()
+        new_job_id = f"job-{uuid4().hex[:12]}"
+        new_job = {
+            "job_id": new_job_id,
+            "project_id": project["project_id"],
+            "mode": "REPORT_ONLY",
+            "status": "SCANNING",
+            "progress": 40,
+            "scope_json": dict(prev_job.get("scope_json") or {}),
+            "coverage_json": {},
+            "analyzer_runs_json": [],
+            "workspace_id": prev_job.get("workspace_id"),
+            "workspace_root": str(ws_root),
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "finished_at": None,
+            "error_code": None,
+            "error_message": None,
+        }
+        self.store.save_job(new_job)
+        self.store.append_event(
+            make_event(
+                job_id=new_job_id,
+                stage="SYSTEM",
+                level="INFO",
+                message=f"Re-scanning patched disposable workspace from job {job_id}.",
+            )
+        )
+
+        profile = profile_project(ws_root)
+        report = AnalyzerOrchestrator().scan(
+            ws_root,
+            profile,
+            project_id=project["project_id"],
+            job_id=new_job_id,
+            timeout_seconds=timeout_seconds,
+        )
+        new_job["coverage_json"] = report.coverage
+        new_job["analyzer_runs_json"] = [
+            {
+                "analyzer": r.analyzer,
+                "status": r.status,
+                "version": r.version,
+                "duration_ms": r.duration_ms,
+                "exit_code": r.exit_code,
+                "error_code": r.error_code,
+                "error": r.error,
+            }
+            for r in report.analyzer_runs
+        ]
+        findings_dicts = [f.model_dump(mode="json") for f in report.findings]
+        exclusions = [str(x).strip().replace("\\", "/") for x in ((new_job["scope_json"] or {}).get("exclusions") or []) if str(x).strip()]
+        if exclusions:
+            findings_dicts = [
+                fd for fd in findings_dicts
+                if not any(ex in str((fd.get("location") or {}).get("path") or "").replace("\\", "/") for ex in exclusions)
+            ]
+
+        self.store.save_findings(new_job_id, findings_dicts)
+        new_job["status"] = "REPORT_READY"
+        new_job["progress"] = 100
+        new_job["finished_at"] = datetime.now(timezone.utc).isoformat()
+        self.store.save_job(new_job)
+        self.store.append_event(
+            make_event(
+                job_id=new_job_id,
+                stage="SCAN",
+                level="SUCCESS" if not findings_dicts else "INFO",
+                message=f"Patched workspace re-scan completed with {len(findings_dicts)} remaining finding(s).",
+            )
+        )
+        return self.store.get_job(new_job_id) or new_job
+
+    def export_workspace_zip(self, job_id: str) -> bytes:
+        """Package the active patched workspace (or original snapshot) as a ZIP archive."""
+        job = self.store.get_job(job_id)
+        if job is None:
+            raise KeyError(f"Unknown job_id: {job_id}")
+        project = self.store.get_project(job["project_id"])
+        if project is None:
+            raise KeyError("Associated project not found.")
+        root = Path(job.get("workspace_root") or project["original_snapshot"]).resolve()
+        if not root.is_dir():
+            raise FileNotFoundError(f"Workspace directory not found: {root}")
+
+        ignored_parts = {".git", ".snapshots", "__pycache__", ".pytest_cache"}
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for path in sorted(root.rglob("*")):
+                if not path.is_file() or path.is_symlink():
+                    continue
+                rel = path.relative_to(root)
+                if any(part in ignored_parts for part in rel.parts):
+                    continue
+                zf.write(path, arcname=rel.as_posix())
+        return buf.getvalue()
+
+    def push_workspace_to_github(
+        self,
+        job_id: str,
+        *,
+        branch: str = "patchzero-fixes",
+        commit_message: str = "Apply PatchZero security fixes",
+        push_mode: str = "branch_pr",
+        base_branch: str | None = None,
+        pr_title: str | None = None,
+        timeout_seconds: int = 45,
+    ) -> dict[str, Any]:
+        """Commit patched workspace changes and push directly to main or to a PR branch."""
+        job = self.store.get_job(job_id)
+        if job is None:
+            raise KeyError(f"Unknown job_id: {job_id}")
+        project = self.store.get_project(job["project_id"])
+        if project is None:
+            raise KeyError("Associated project not found.")
+        if project["source_type"] != "github":
+            raise ValueError("GitHub push is only supported for projects cloned from GitHub.")
+
+        ws_root_str = job.get("workspace_root")
+        if not ws_root_str or not Path(ws_root_str).is_dir():
+            raise ValueError("No patched workspace exists yet. Apply at least one patch before pushing.")
+        ws_root = Path(ws_root_str).resolve()
+
+        mode_norm = (push_mode or "branch_pr").strip().lower()
+        if mode_norm not in {"direct", "branch_pr"}:
+            raise ValueError(f"Unsupported push_mode: {push_mode!r}")
+
+        def _validate_branch(name: str) -> str:
+            cleaned = name.strip()
+            if (
+                not cleaned
+                or ".." in cleaned
+                or cleaned.startswith("/")
+                or cleaned.endswith("/")
+                or not re.match(r"^[A-Za-z0-9._/-]+$", cleaned)
+            ):
+                raise ValueError(f"Invalid git branch name: {name!r}")
+            return cleaned
+
+        clean_branch = _validate_branch(branch)
+        clean_msg = commit_message.strip() or "Apply PatchZero security fixes"
+        repo_url = str(project["source_ref_redacted"]).rstrip("/")
+        clone_url = repo_url if repo_url.endswith(".git") else f"{repo_url}.git"
+
+        with tempfile.TemporaryDirectory(prefix="pz-gh-push-") as tmpdir:
+            repo_dir = Path(tmpdir) / "repo"
+            clone_proc = subprocess.run(
+                ["git", "clone", clone_url, str(repo_dir)],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            if clone_proc.returncode != 0:
+                raise RuntimeError(f"Git clone failed: {(clone_proc.stderr or clone_proc.stdout).strip()}")
+
+            head_ref = subprocess.run(
+                ["git", "-C", str(repo_dir), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            detected_base = (head_ref.stdout or "").strip()
+            if detected_base.startswith("origin/"):
+                detected_base = detected_base[len("origin/") :]
+            if not detected_base:
+                cur_head = subprocess.run(
+                    ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+                detected_base = (cur_head.stdout or "").strip() or "main"
+
+            target_base = _validate_branch(base_branch) if base_branch else detected_base
+            if mode_norm == "direct":
+                target_branch = clean_branch or target_base
+            else:
+                target_branch = clean_branch
+                if target_branch == target_base:
+                    raise ValueError(
+                        f"Feature branch '{target_branch}' must be different from base branch '{target_base}' to create a Pull Request."
+                    )
+
+            ls_proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "ls-remote", "--heads", "origin", target_branch],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            branch_exists = bool((ls_proc.stdout or "").strip())
+            if branch_exists:
+                chk_proc = subprocess.run(
+                    ["git", "-C", str(repo_dir), "checkout", target_branch],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+                if chk_proc.returncode != 0:
+                    raise RuntimeError(f"Git checkout failed: {(chk_proc.stderr or chk_proc.stdout).strip()}")
+                if mode_norm == "branch_pr":
+                    # Sync older feature branch with latest base branch before applying workspace files
+                    subprocess.run(
+                        ["git", "-C", str(repo_dir), "merge", "--no-edit", "-X", "theirs", f"origin/{target_base}"],
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_seconds,
+                        check=False,
+                    )
+            else:
+                if mode_norm == "branch_pr":
+                    subprocess.run(
+                        ["git", "-C", str(repo_dir), "checkout", target_base],
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_seconds,
+                        check=False,
+                    )
+                chk_proc = subprocess.run(
+                    ["git", "-C", str(repo_dir), "checkout", "-b", target_branch],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+                if chk_proc.returncode != 0:
+                    raise RuntimeError(f"Git checkout failed: {(chk_proc.stderr or chk_proc.stdout).strip()}")
+
+            # Replace working tree contents (excluding .git) with the patched disposable workspace
+            for item in list(repo_dir.iterdir()):
+                if item.name == ".git":
+                    continue
+                if item.is_dir():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+
+            ignored_names = {".git", ".snapshots", "__pycache__", ".pytest_cache"}
+            for src_path in ws_root.rglob("*"):
+                rel = src_path.relative_to(ws_root)
+                if any(part in ignored_names for part in rel.parts) or src_path.is_symlink():
+                    continue
+                dst_path = repo_dir / rel
+                if src_path.is_dir():
+                    dst_path.mkdir(parents=True, exist_ok=True)
+                elif src_path.is_file():
+                    dst_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_path, dst_path)
+
+            compare_url = (
+                f"{repo_url}/compare/{target_base}...{target_branch}?expand=1"
+                if mode_norm == "branch_pr" and repo_url.startswith("https://github.com/")
+                else None
+            )
+
+            status_proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            changed_lines = [ln for ln in (status_proc.stdout or "").splitlines() if ln.strip()]
+            if not changed_lines:
+                msg = (
+                    f"Remote branch '{target_branch}' already matches the patched workspace."
+                    if branch_exists
+                    else "No applied changes in workspace yet — click 'Apply to Workspace' on a patch before pushing."
+                )
+                return {
+                    "pushed": False,
+                    "push_mode": mode_norm,
+                    "branch": target_branch,
+                    "base_branch": target_base,
+                    "commit_sha": None,
+                    "changed_files": [],
+                    "pr_url": None,
+                    "pr_create_url": compare_url if branch_exists else None,
+                    "message": msg,
+                }
+
+            subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, capture_output=True, text=True, timeout=timeout_seconds)
+            commit_proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "commit", "-m", clean_msg],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            if commit_proc.returncode != 0:
+                raise RuntimeError(f"Git commit failed: {(commit_proc.stderr or commit_proc.stdout).strip()}")
+
+            sha_proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            commit_sha = (sha_proc.stdout or "").strip()
+
+            push_proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "push", "-u", "origin", target_branch],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            if push_proc.returncode != 0:
+                raise RuntimeError(f"Git push failed: {(push_proc.stderr or push_proc.stdout).strip()}")
+
+            pr_url: str | None = None
+            if mode_norm == "branch_pr":
+                pr_url = self._maybe_create_github_pr(
+                    repo_url=repo_url,
+                    head_branch=target_branch,
+                    base_branch=target_base,
+                    title=(pr_title or clean_msg).strip(),
+                )
+
+            self.store.append_event(
+                make_event(
+                    job_id=job_id,
+                    stage="SYSTEM",
+                    level="SUCCESS",
+                    message=(
+                        f"Committed and pushed patched workspace to GitHub branch '{target_branch}' ({commit_sha})."
+                        + (f" PR: {pr_url}" if pr_url else "")
+                    ),
+                )
+            )
+            if mode_norm == "direct":
+                summary = f"Committed `{commit_sha}` and pushed directly to `{target_branch}`."
+            elif pr_url:
+                summary = f"Committed `{commit_sha}` to `{target_branch}` and created Pull Request: {pr_url}"
+            elif compare_url:
+                summary = f"Committed `{commit_sha}` and pushed to branch `{target_branch}`. [Open Pull Request on GitHub]({compare_url})"
+            else:
+                summary = f"Committed `{commit_sha}` and pushed to branch `{target_branch}`."
+
+            return {
+                "pushed": True,
+                "push_mode": mode_norm,
+                "branch": target_branch,
+                "base_branch": target_base,
+                "commit_sha": commit_sha,
+                "repo_url": repo_url,
+                "changed_files": changed_lines,
+                "pr_url": pr_url,
+                "pr_create_url": compare_url,
+                "message": summary,
+            }
+
+    @staticmethod
+    def _maybe_create_github_pr(
+        *,
+        repo_url: str,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+    ) -> str | None:
+        """Create (or fetch existing) GitHub PR when PATCHZERO_GITHUB_TOKEN / GITHUB_TOKEN is set."""
+        token = (os.environ.get("PATCHZERO_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+        match = re.match(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$", repo_url)
+        if not token or not match:
+            return None
+        owner, repo = match.group(1), match.group(2)
+        import requests
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        api_base = f"https://api.github.com/repos/{owner}/{repo}/pulls"
+        try:
+            resp = requests.post(
+                api_base,
+                headers=headers,
+                json={
+                    "title": title or "Apply PatchZero security fixes",
+                    "head": head_branch,
+                    "base": base_branch,
+                    "body": "Automated defensive security fixes verified in a PatchZero disposable workspace.",
+                },
+                timeout=15,
+            )
+            if resp.status_code in {200, 201}:
+                return str(resp.json().get("html_url") or "") or None
+            if resp.status_code == 422:
+                existing = requests.get(
+                    api_base,
+                    headers=headers,
+                    params={"head": f"{owner}:{head_branch}", "base": base_branch, "state": "open"},
+                    timeout=15,
+                )
+                if existing.ok and isinstance(existing.json(), list) and existing.json():
+                    return str(existing.json()[0].get("html_url") or "") or None
+        except requests.RequestException:
+            return None
+        return None
 
     def _check_lab_db_health(self) -> dict[str, Any]:
         lab_db = LabConfig.from_env().db_path

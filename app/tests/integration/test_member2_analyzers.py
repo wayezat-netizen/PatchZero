@@ -82,3 +82,20 @@ def test_semgrep_adapter_real_scan_against_target_lab_and_benchmark() -> None:
     findings = normalize_findings(raw, project_id="patchzero-lab", job_id="it-semgrep", profile=profile)
     summary = evaluate_against_benchmark(findings, MANIFEST_PATH)
     assert summary["detected_cases_count"] >= 14, f"Unexpectedly low recall: {summary}"
+
+
+def test_semgrep_adapter_scans_gitignored_workspace(tmp_path: Path) -> None:
+    adapter = SemgrepAdapter()
+    health = adapter.health_check()
+    if not health.available:
+        pytest.skip(f"Semgrep unavailable in current environment: {health.error}")
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".gitignore").write_text("artifacts/\n", encoding="utf-8")
+    workspace = tmp_path / "artifacts" / "proj-1" / "original"
+    workspace.mkdir(parents=True)
+    (workspace / "app.js").write_text('const API_KEY = "sk_test_123456";\n', encoding="utf-8")
+
+    findings = adapter.scan(workspace, ScanConfig(timeout_seconds=30))
+    assert "app.js" in adapter.last_scanned_files
+    assert len(findings) >= 1

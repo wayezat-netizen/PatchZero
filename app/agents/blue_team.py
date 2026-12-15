@@ -52,6 +52,9 @@ def propose_patch_for_finding(
         for ev in (finding.get("evidence") or [])
         if isinstance(ev, dict)
     )
+    start_line = loc.get("start_line")
+    if start_line:
+        evidence_summary = f"Line {start_line}: {evidence_summary}" if evidence_summary else f"Line {start_line}"
 
     try:
         output = provider.propose_patch(

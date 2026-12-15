@@ -332,6 +332,37 @@ def _try_general_deterministic_patch(
                 "Users can only access notes belonging to their authenticated session user_id.",
             )
 
+    # 12. JS/TS DOM XSS via .innerHTML (CWE-79)
+    if rel_path.lower().endswith((".js", ".jsx", ".ts", ".tsx")) and ("CWE-79" in cwe_set or "innerhtml" in low_title):
+        if ".innerHTML =" in file_content or ".innerHTML=" in file_content:
+            updated = re.sub(r"\.innerHTML\s*=", ".textContent =", file_content)
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "Replace unsafe '.innerHTML' assignment with '.textContent' to prevent DOM XSS.",
+                    "Untrusted strings are rendered as plain text instead of parsed as HTML.",
+                )
+
+    # 13. JS/TS hardcoded secret literal (CWE-798)
+    if rel_path.lower().endswith((".js", ".jsx", ".ts", ".tsx")) and ("CWE-798" in cwe_set or "secret" in low_title):
+        js_secret_re = re.compile(
+            r"""^([ \t]*(?:const|let)\s+([A-Z0-9_]*(?:SECRET|API_KEY|JWT_SECRET|PASSWORD|TOKEN)[A-Z0-9_]*)\s*=\s*)(["'])[^"'\n]{6,}\3(.*)$""",
+            re.IGNORECASE | re.MULTILINE,
+        )
+        if js_secret_re.search(file_content):
+            updated = js_secret_re.sub(
+                r'\1(typeof process !== "undefined" && process.env ? process.env.\2 : "")\4',
+                file_content,
+            )
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "Remove hardcoded secret literal and load configuration from environment variables at runtime.",
+                    "Static credentials are no longer embedded in client or server JavaScript source.",
+                )
+
     return None
 
 
@@ -515,7 +546,32 @@ def _strip_json_fences(raw: str) -> str:
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*\n?", "", text)
         text = re.sub(r"\n?```\s*$", "", text)
+    text = text.strip()
+    if not text.startswith("{"):
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            text = text[start : end + 1]
     return text.strip()
+
+
+def _clean_unified_diff(raw_diff: str) -> str:
+    """Strip markdown fences and trailing LLM patch markers like '*** End of diff'."""
+    text = (raw_diff or "").strip()
+    if not text:
+        return ""
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:diff|patch)?\s*\n?", "", text)
+        text = re.sub(r"\n?```\s*$", "", text)
+    cleaned_lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped in {"*** Begin Patch", "*** End Patch", "*** End of diff", "*** End File"}:
+            continue
+        if stripped.startswith("```"):
+            continue
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines).strip() + ("\n" if cleaned_lines else "")
 
 
 class OpenAICompatibleLLMProvider:
@@ -687,6 +743,8 @@ class OpenAICompatibleLLMProvider:
         )
         for attempt in range(2):
             data = self._chat_json(messages)
+            if isinstance(data, dict) and isinstance(data.get("unified_diff"), str):
+                data["unified_diff"] = _clean_unified_diff(data["unified_diff"])
             try:
                 return BlueTeamOutput(**data, provider=self.provider_name, model=self.model_name)
             except ValidationError as exc:

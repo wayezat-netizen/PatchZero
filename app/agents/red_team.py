@@ -389,6 +389,22 @@ def verify_finding_in_lab(
             ),
         )
 
+    case_id = finding.get("benchmark_case_id")
+    test_case = LAB_TEST_CATALOG.get(str(case_id or "").upper())
+    cfg = scope or {}
+
+    if test_case is None and not cfg.get("target_url") and not cfg.get("lab_mode"):
+        return RedTeamResult(
+            finding_id=finding_id,
+            case_id=case_id,
+            status="INCONCLUSIVE",
+            attempts=0,
+            summary=(
+                f"Static-only or unmapped case '{case_id or 'unknown'}': "
+                "runtime exploit proof unavailable without a matching lab/URL probe."
+            ),
+        )
+
     try:
         validated_target = validate_target_scope(scope)
     except ScopeValidationError as exc:
@@ -400,7 +416,6 @@ def verify_finding_in_lab(
             summary=f"Scope validation blocked Red-Team test: {exc}",
         )
 
-    test_case = LAB_TEST_CATALOG.get(str(case_id or "").upper())
     if test_case is None:
         return RedTeamResult(
             finding_id=finding_id,

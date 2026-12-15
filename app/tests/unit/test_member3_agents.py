@@ -209,3 +209,10 @@ def test_red_team_confirms_lab_vulnerabilities_and_marks_unknown_inconclusive() 
         flask_client=client,
     )
     assert unknown.status == "INCONCLUSIVE"
+
+    static_external = verify_finding_in_lab(
+        {"finding_id": "f-js", "benchmark_case_id": None},
+        scope={"lab_mode": False, "patch_static_candidates": True},
+    )
+    assert static_external.status == "INCONCLUSIVE"
+    assert "runtime exploit proof unavailable" in static_external.summary.lower()

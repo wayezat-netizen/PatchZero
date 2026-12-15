@@ -82,3 +82,53 @@ def test_apply_unified_diff_supports_bare_hunk_headers_and_line_offset(tmp_path:
     assert changed == ["vulnerable_test_page.html"]
     assert "{{ query }}" in target.read_text(encoding="utf-8")
     assert "| safe" not in target.read_text(encoding="utf-8")
+
+
+def test_apply_unified_diff_ignores_end_markers_and_matches_redacted_secrets(tmp_path: Path) -> None:
+    target = tmp_path / "script.js"
+    target.write_text(
+        'const PORTFOLIO_API_KEY = "pk_live_9f8a7b6c5d4e3f2a1b0c";\nconsole.log("ready");\n',
+        encoding="utf-8",
+    )
+    llm_diff = (
+        "--- a/script.js\n"
+        "+++ b/script.js\n"
+        "@@\n"
+        '-const PORTFOLIO_API_KEY = "[REDACTED]";\n'
+        '+const PORTFOLIO_API_KEY = process.env.PORTFOLIO_API_KEY || "";\n'
+        ' console.log("ready");\n'
+        "*** End of diff\n"
+    )
+    res = validate_unified_diff(llm_diff, allowed_files={"script.js"})
+    assert res.valid, res.reason
+    changed = apply_unified_diff(tmp_path, llm_diff, allowed_files={"script.js"})
+    assert changed == ["script.js"]
+    updated = target.read_text(encoding="utf-8")
+    assert "pk_live_9f8a7b6c5d4e3f2a1b0c" not in updated
+    assert "process.env.PORTFOLIO_API_KEY" in updated
+
+
+def test_apply_unified_diff_handles_indentation_shift_and_wrong_line_number(tmp_path: Path) -> None:
+    target = tmp_path / "index.html"
+    prefix = "".join(f"<!-- line {i} -->\n" for i in range(1, 300))
+    target.write_text(
+        prefix
+        + '        <template id="bio-template">\n'
+        + '            <p>{{ bio_note | safe }}</p>\n'
+        + '        </template>\n',
+        encoding="utf-8",
+    )
+    shifted_diff = (
+        "--- a/index.html\n"
+        "+++ b/index.html\n"
+        "@@ -215,3 +215,3 @@\n"
+        '    <template id="bio-template">\n'
+        '-        <p>{{ bio_note | safe }}</p>\n'
+        '+        <p>{{ bio_note }}</p>\n'
+        '    </template>\n'
+    )
+    changed = apply_unified_diff(tmp_path, shifted_diff, allowed_files={"index.html"})
+    assert changed == ["index.html"]
+    updated = target.read_text(encoding="utf-8")
+    assert '            <p>{{ bio_note }}</p>' in updated
+    assert "| safe" not in updated

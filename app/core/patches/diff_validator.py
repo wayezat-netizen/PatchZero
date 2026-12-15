@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
 
+from app.core.findings.schema import redact_secrets
 from app.core.patches.schema import DiffValidationResult
 
 
@@ -15,6 +16,7 @@ _SUSPICIOUS_ADDED_RE = re.compile(
     r"(?:API_KEY|SECRET_KEY|PASSWORD|AUTH_TOKEN)\s*=\s*[\"'][^\"']+[\"'])"
 )
 _PROTECTED_NAMES = {".env", ".git", "lab.db", "pyproject.toml"}
+_NON_DIFF_MARKERS = ("*** Begin Patch", "*** End Patch", "*** End of diff", "*** End File", "```")
 
 
 class DiffValidationError(ValueError):
@@ -72,7 +74,7 @@ def _parse_unified_diff(unified_diff: str) -> list[_FilePatch]:
     idx = 0
     while idx < len(lines):
         line = lines[idx]
-        if line.startswith("diff --git ") or line.startswith("index "):
+        if line.startswith("diff --git ") or line.startswith("index ") or line.strip().startswith(_NON_DIFF_MARKERS):
             idx += 1
             continue
         if not line.startswith("--- "):
@@ -94,6 +96,9 @@ def _parse_unified_diff(unified_diff: str) -> list[_FilePatch]:
         while idx < len(lines) and not lines[idx].startswith("--- "):
             if lines[idx].startswith("diff --git "):
                 break
+            if lines[idx].strip().startswith(_NON_DIFF_MARKERS):
+                idx += 1
+                continue
             if lines[idx].startswith("@@"):
                 header_line = lines[idx].strip()
                 match = _HUNK_HEADER_RE.match(header_line)
@@ -113,14 +118,20 @@ def _parse_unified_diff(unified_diff: str) -> list[_FilePatch]:
                 hunk_lines: list[str] = []
                 while idx < len(lines):
                     cur = lines[idx]
-                    if cur.startswith(("@@", "--- ", "diff --git ")):
+                    if cur.startswith(("@@", "--- ", "diff --git ")) or cur.strip().startswith(_NON_DIFF_MARKERS):
                         break
                     if cur.startswith("\\ No newline at end of file"):
                         idx += 1
                         continue
-                    if cur == "" and (idx + 1 >= len(lines) or lines[idx + 1].startswith(("@@", "--- ", "diff --git "))):
-                        idx += 1
-                        continue
+                    if cur == "":
+                        nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
+                        if idx + 1 >= len(lines) or nxt.startswith(("@@", "--- ", "diff --git ")) or nxt.strip().startswith(_NON_DIFF_MARKERS):
+                            idx += 1
+                            continue
+                        if nxt.startswith((" ", "+", "-")):
+                            hunk_lines.append(" ")
+                            idx += 1
+                            continue
                     if not cur.startswith((" ", "+", "-")):
                         raise DiffValidationError(f"Unexpected diff line prefix: {cur!r}")
                     hunk_lines.append(cur)
@@ -207,21 +218,74 @@ def validate_unified_diff(
     )
 
 
+def _line_matches(original_line: str, expected_line: str, *, ignore_indent: bool = False) -> bool:
+    """Match source lines exactly, via secret redaction, or trimmed indentation."""
+    if original_line == expected_line:
+        return True
+    if "[REDACTED]" in expected_line:
+        redacted = redact_secrets(original_line) or ""
+        if redacted == expected_line:
+            return True
+        if ignore_indent and redacted.strip() == expected_line.strip():
+            return True
+    if ignore_indent:
+        return original_line.strip() == expected_line.strip()
+    return False
+
+
+def _slice_matches(
+    original_lines: list[str],
+    start: int,
+    expected_old: list[str],
+    *,
+    ignore_indent: bool = False,
+) -> bool:
+    if start < 0 or start + len(expected_old) > len(original_lines):
+        return False
+    return all(
+        _line_matches(original_lines[start + offset], exp, ignore_indent=ignore_indent)
+        for offset, exp in enumerate(expected_old)
+    )
+
+
 def _find_unique_hunk_start(
     original_lines: list[str],
     expected_old: list[str],
     cursor: int,
+    *,
+    ignore_indent: bool = False,
 ) -> int | None:
-    """Locate a unique exact match for a hunk's context/deleted lines from cursor onward."""
+    """Locate a unique match for a hunk's context/deleted lines from cursor onward."""
     if not expected_old:
+        return None
+    if ignore_indent and not any(line.strip() for line in expected_old):
         return None
     n = len(expected_old)
     matches = [
         pos
         for pos in range(cursor, len(original_lines) - n + 1)
-        if original_lines[pos : pos + n] == expected_old
+        if _slice_matches(original_lines, pos, expected_old, ignore_indent=ignore_indent)
     ]
     return matches[0] if len(matches) == 1 else None
+
+
+def _leading_ws(line: str) -> str:
+    return line[: len(line) - len(line.lstrip(" \t"))]
+
+
+def _adjust_added_indent(orig_sample: str | None, exp_sample: str | None, added_text: str) -> str:
+    """Preserve real file indentation when LLM diff shifted indentation uniformly."""
+    if not added_text.strip() or orig_sample is None or exp_sample is None:
+        return added_text
+    orig_ws = _leading_ws(orig_sample)
+    exp_ws = _leading_ws(exp_sample)
+    if orig_ws == exp_ws:
+        return added_text
+    if len(orig_ws) > len(exp_ws) and orig_ws.endswith(exp_ws):
+        return orig_ws[: len(orig_ws) - len(exp_ws)] + added_text
+    if len(exp_ws) > len(orig_ws) and added_text.startswith(exp_ws[: len(exp_ws) - len(orig_ws)]):
+        return added_text[len(exp_ws) - len(orig_ws) :]
+    return added_text
 
 
 def _apply_hunks_to_lines(original_lines: list[str], hunks: list[_Hunk], rel_path: str) -> list[str]:
@@ -229,47 +293,67 @@ def _apply_hunks_to_lines(original_lines: list[str], hunks: list[_Hunk], rel_pat
     cursor = 0
     for hunk in hunks:
         expected_old = [line[1:] for line in hunk.lines if line[0] in (" ", "-")]
+        ignore_indent = False
         if hunk.old_start is None:
             matched_idx = _find_unique_hunk_start(original_lines, expected_old, cursor)
             if matched_idx is None:
-                raise DiffApplicationError(
-                    f"Context mismatch in {rel_path}: could not uniquely locate hunk without line numbers."
-                )
+                matched_idx = _find_unique_hunk_start(original_lines, expected_old, cursor, ignore_indent=True)
+                if matched_idx is None:
+                    raise DiffApplicationError(
+                        f"Context mismatch in {rel_path}: could not uniquely locate hunk without line numbers."
+                    )
+                ignore_indent = True
             target_idx = matched_idx
         else:
             target_idx = max(0, hunk.old_start - 1)
             if target_idx < cursor or target_idx > len(original_lines):
                 matched_idx = _find_unique_hunk_start(original_lines, expected_old, cursor)
                 if matched_idx is None:
-                    raise DiffApplicationError(
-                        f"Hunk start line {hunk.old_start} out of bounds for {rel_path}."
-                    )
+                    matched_idx = _find_unique_hunk_start(original_lines, expected_old, cursor, ignore_indent=True)
+                    if matched_idx is None:
+                        raise DiffApplicationError(
+                            f"Hunk start line {hunk.old_start} out of bounds for {rel_path}."
+                        )
+                    ignore_indent = True
                 target_idx = matched_idx
-            elif expected_old and original_lines[target_idx : target_idx + len(expected_old)] != expected_old:
+            elif expected_old and not _slice_matches(original_lines, target_idx, expected_old):
                 matched_idx = _find_unique_hunk_start(original_lines, expected_old, cursor)
                 if matched_idx is not None:
                     target_idx = matched_idx
+                else:
+                    matched_idx = _find_unique_hunk_start(original_lines, expected_old, cursor, ignore_indent=True)
+                    if matched_idx is not None:
+                        target_idx = matched_idx
+                        ignore_indent = True
+                    elif _slice_matches(original_lines, target_idx, expected_old, ignore_indent=True):
+                        ignore_indent = True
 
         result.extend(original_lines[cursor:target_idx])
         idx = target_idx
+        last_orig_sample: str | None = None
+        last_exp_sample: str | None = None
         for raw_line in hunk.lines:
             tag = raw_line[0]
             text = raw_line[1:]
             if tag == " ":
-                if idx >= len(original_lines) or original_lines[idx] != text:
+                if idx >= len(original_lines) or not _line_matches(original_lines[idx], text, ignore_indent=ignore_indent):
                     raise DiffApplicationError(
                         f"Context mismatch in {rel_path} near line {idx + 1}."
                     )
+                last_orig_sample = original_lines[idx]
+                last_exp_sample = text
                 result.append(original_lines[idx])
                 idx += 1
             elif tag == "-":
-                if idx >= len(original_lines) or original_lines[idx] != text:
+                if idx >= len(original_lines) or not _line_matches(original_lines[idx], text, ignore_indent=ignore_indent):
                     raise DiffApplicationError(
                         f"Delete mismatch in {rel_path} near line {idx + 1}."
                     )
+                last_orig_sample = original_lines[idx]
+                last_exp_sample = text
                 idx += 1
             elif tag == "+":
-                result.append(text)
+                result.append(_adjust_added_indent(last_orig_sample, last_exp_sample, text) if ignore_indent else text)
         cursor = idx
     result.extend(original_lines[cursor:])
     return result

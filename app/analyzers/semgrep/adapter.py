@@ -53,6 +53,7 @@ class SemgrepAdapter:
                 "scan",
                 "--config",
                 str(rules),
+                "--no-git-ignore",
                 "--json",
                 "--quiet",
                 "--metrics=off",

@@ -10,6 +10,7 @@ import time
 
 from dotenv import load_dotenv
 import streamlit as st
+import streamlit.components.v1 as components
 
 from app.core.intake.intake_manager import (
     IntakeError,
@@ -70,6 +71,58 @@ if "patch_static_candidates" not in st.session_state:
     st.session_state.patch_static_candidates = True
 if "url_active_mode" not in st.session_state:
     st.session_state.url_active_mode = False
+if "_pending_screen" not in st.session_state:
+    st.session_state._pending_screen = None
+
+
+def _set_flash(level: str, message: str) -> None:
+    st.session_state._pz_flash = (level, message)
+
+
+def _render_flash() -> None:
+    item = st.session_state.pop("_pz_flash", None)
+    if not item:
+        return
+    level, message = item
+    getattr(st, level, st.info)(message)
+
+
+def _set_section_flash(section: str, level: str, message: str) -> None:
+    flashes = dict(st.session_state.get("_pz_section_flashes") or {})
+    flashes[section] = (level, message)
+    st.session_state._pz_section_flashes = flashes
+
+
+def _render_section_flash(section: str) -> None:
+    flashes = dict(st.session_state.get("_pz_section_flashes") or {})
+    item = flashes.pop(section, None)
+    st.session_state._pz_section_flashes = flashes
+    if not item:
+        return
+    level, message = item
+    getattr(st, level, st.info)(message)
+
+
+def _scroll_to_top_if_needed() -> None:
+    if not st.session_state.pop("_pz_scroll_top", False):
+        return
+    components.html(
+        """
+        <script>
+          const doc = window.parent.document;
+          const targets = [
+            doc.querySelector('section.main'),
+            doc.querySelector('[data-testid="stAppViewContainer"]'),
+            doc.querySelector('[data-testid="stMain"]'),
+            doc.documentElement,
+            doc.body,
+          ];
+          targets.forEach((el) => { if (el) el.scrollTop = 0; });
+          window.parent.scrollTo(0, 0);
+        </script>
+        """,
+        height=0,
+    )
 
 
 def _severity_badge(sev: str) -> str:
@@ -126,7 +179,9 @@ ACTIVE_JOB_STATES = {
 with st.sidebar:
     st.title("🛡️ PatchZero")
     st.caption("Autonomous Red-Team & Self-Healing Console")
-    selected_screen = st.radio("Navigation", SCREENS, label_visibility="collapsed")
+    if st.session_state.get("_pending_screen") in SCREENS:
+        st.session_state.nav_screen = st.session_state.pop("_pending_screen")
+    selected_screen = st.radio("Navigation", SCREENS, key="nav_screen", label_visibility="collapsed")
     st.divider()
     cur_proj = _active_project()
     cur_job = _active_job()
@@ -136,6 +191,9 @@ with st.sidebar:
         st.markdown(f"**Job Status:** `{cur_job['status']}` ({cur_job['progress']}%)")
     st.divider()
     st.info("Never trust, always verify. Scanner output is a lead until confirmed with evidence.")
+
+_scroll_to_top_if_needed()
+_render_flash()
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +523,12 @@ elif selected_screen == SCREENS[3]:
         st.subheader(f"Findings ({len(filtered)} shown / {len(findings)} total)")
         if not filtered:
             st.info("No findings match the current filters.")
+            if not findings and job.get("workspace_root") and Path(job["workspace_root"]).is_dir():
+                st.success("All scanned findings in the patched workspace are resolved!")
+                if st.button("🚀 Go to 6. Patch Review to Download / Push to GitHub", type="primary"):
+                    st.session_state._pending_screen = SCREENS[5]
+                    st.session_state._pz_scroll_top = True
+                    st.rerun()
         else:
             for f in filtered:
                 loc = f.get("location") or {}
@@ -478,7 +542,9 @@ elif selected_screen == SCREENS[3]:
                 )
                 if c2.button("Inspect", key=f"insp_{f['finding_id']}"):
                     st.session_state.active_finding_id = f["finding_id"]
-                    st.success("Selected! Open **5. Finding Detail** in the sidebar.")
+                    st.session_state._pending_screen = SCREENS[4]
+                    st.session_state._pz_scroll_top = True
+                    st.rerun()
 
 
 # ---------------------------------------------------------------------------
@@ -518,7 +584,11 @@ elif selected_screen == SCREENS[4]:
         st.markdown(f"**Remediation Guidance:** {f.get('remediation') or 'See triage below.'}")
 
         if f.get("triage"):
-            st.info(f"**AI Triage Explanation:** {f['triage'].get('explanation')}")
+            tr = f["triage"]
+            st.info(
+                f"**AI Triage Explanation:** {tr.get('explanation', '')}\n\n"
+                f"**Impact:** {tr.get('impact', 'N/A')}"
+            )
 
         st.subheader("Evidence (Secrets Redacted)")
         for ev in f.get("evidence") or []:
@@ -533,22 +603,35 @@ elif selected_screen == SCREENS[4]:
         if a1.button("💡 Explain"):
             try:
                 job_service.explain_finding(fid)
+                _set_flash("success", "AI triage explanation updated.")
                 st.rerun()
             except Exception as exc:
                 st.error(f"Explain failed: {exc}")
-        if a2.button("🎯 Verify in Lab"):
+        if a2.button("🎯 Test in Lab", help="Runs live Target Lab or Website URL exploit verification when applicable."):
             try:
                 res = job_service.verify_finding(fid)
-                st.success(f"Red-Team Result: {res['status']} — {res['summary']}")
+                level = "success" if res["status"] == "CONFIRMED" else "info"
+                _set_flash(level, f"Lab / Red-Team Result ({res['status']}): {res['summary']}")
                 st.rerun()
             except Exception as exc:
                 st.error(f"Verification failed: {exc}")
         if a3.button("🩹 Generate Patch"):
             try:
                 patch = job_service.propose_patch(fid)
-                st.success(f"Patch `{patch['patch_id']}` generated (status={patch['status']}). Open **6. Patch Review**.")
+                level = "success" if patch["status"] == "PROPOSED" else "warning"
+                _set_flash(level, f"Patch `{patch['patch_id']}` generated (status={patch['status']}).")
+                st.session_state._pending_screen = SCREENS[5]
+                st.session_state._pz_scroll_top = True
+                st.rerun()
             except Exception as exc:
                 st.error(f"Patch generation failed: {exc}")
+
+        proj = _active_project()
+        if proj and proj["source_type"] not in {"local_lab", "website_url"}:
+            st.caption(
+                "Note: Live **Test in Lab** probes target the running Local Target Lab or Website URL. "
+                "For static GitHub/ZIP repositories, use **🩹 Generate Patch** → **Apply to Workspace** → **Verify Gates**."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -561,42 +644,59 @@ elif selected_screen == SCREENS[5]:
     if not patches:
         st.info("No patch proposals yet. Run `ASSISTED_FIX` or click **Generate Patch** in Finding Detail.")
     else:
-        for p in patches:
-            with st.expander(f"Patch {p['patch_id']} — Status: {p['status']} (Attempt #{p['attempt_no']})", expanded=True):
+        for p in reversed(patches):
+            is_active_patch = p["status"] in {"PROPOSED", "APPLIED", "VERIFIED"}
+            with st.expander(f"Patch {p['patch_id']} — Status: {p['status']} (Attempt #{p['attempt_no']})", expanded=is_active_patch):
                 st.markdown(f"**Rationale:** {p.get('rationale')}")
                 if p.get("expected_security_property"):
                     st.markdown(f"**Expected Security Property:** {p.get('expected_security_property')}")
                 st.markdown(f"**Changed Files:** `{', '.join(p.get('changed_files') or [])}`")
                 st.code(p.get("unified_diff") or "(No diff generated)", language="diff")
 
+                can_apply = p["status"] in {"PROPOSED", "ROLLED_BACK"} and bool(p.get("unified_diff"))
+                can_verify = p["status"] == "APPLIED"
+                can_reject = p["status"] not in {"REJECTED", "ROLLED_BACK"}
+
                 c1, c2, c3, c4, c5 = st.columns(5)
-                if c1.button("Apply to Workspace", key=f"app_{p['patch_id']}"):
+                if c1.button(
+                    "Apply to Workspace",
+                    key=f"app_{p['patch_id']}",
+                    type="primary" if can_apply else "secondary",
+                    disabled=not can_apply,
+                ):
                     try:
                         job_service.apply_patch(p["patch_id"])
-                        st.success("Applied to disposable workspace (original files untouched).")
+                        _set_flash(
+                            "success",
+                            f"Patch `{p['patch_id']}` applied to disposable workspace! Next, click **Verify Gates**.",
+                        )
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Apply failed: {exc}")
-                if c2.button("Verify Gates", key=f"vg_{p['patch_id']}"):
+                if c2.button("Verify Gates", key=f"vg_{p['patch_id']}", disabled=not can_verify):
                     try:
                         ver = job_service.verify_patch(p["patch_id"])
-                        st.info(f"Verification result: {ver['final_status']}")
+                        level = "success" if ver["final_status"] == "VERIFIED" else "warning"
+                        _set_flash(
+                            level,
+                            f"Verification `{ver['final_status']}` — Security: `{ver['reattack_status']}`, Build: `{ver['build_status']}`.",
+                        )
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Verify failed: {exc}")
                 if c3.button("Generate Again", key=f"regen_{p['patch_id']}"):
                     try:
                         new_p = job_service.regenerate_patch(p["patch_id"])
-                        st.success(f"Regenerated patch `{new_p['patch_id']}`.")
+                        _set_flash("success", f"Regenerated patch `{new_p['patch_id']}` (status={new_p['status']}).")
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Regenerate failed: {exc}")
-                if c4.button("Reject / Rollback", key=f"rej_{p['patch_id']}"):
+                if c4.button("Reject / Rollback", key=f"rej_{p['patch_id']}", disabled=not can_reject):
                     try:
                         if p["status"] in {"APPLIED", "VERIFIED"}:
                             job_service.rollback_patch(p["patch_id"])
                         job_service.reject_patch(p["patch_id"])
-                        st.warning("Patch rejected / rolled back.")
+                        _set_flash("warning", f"Patch `{p['patch_id']}` rejected / rolled back.")
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Rollback/Reject failed: {exc}")
@@ -607,6 +707,132 @@ elif selected_screen == SCREENS[5]:
                     mime="text/plain",
                     key=f"dl_{p['patch_id']}",
                 )
+
+                if p["status"] in {"APPLIED", "VERIFIED"} and p.get("changed_files"):
+                    with st.expander("📄 Inspect Updated File(s) in Disposable Workspace", expanded=False):
+                        for rel_f in p["changed_files"]:
+                            try:
+                                content = job_service.read_workspace_file(job["job_id"], rel_f)
+                                st.caption(f"Workspace path: `{job.get('workspace_root')}/{rel_f}`")
+                                st.code(content, language=Path(rel_f).suffix.lstrip(".") or "text")
+                            except Exception as exc:
+                                st.warning(f"Could not read {rel_f}: {exc}")
+
+    if job and job.get("workspace_root") and Path(job["workspace_root"]).is_dir():
+        st.divider()
+        st.subheader("Workspace Actions (Re-Scan, Export & GitHub Push)")
+        from app.core.patches.workspace import compute_tree_checksums
+
+        proj = _active_project()
+        ws_has_changes = True
+        if proj and Path(proj["original_snapshot"]).is_dir():
+            ws_has_changes = compute_tree_checksums(Path(job["workspace_root"])) != compute_tree_checksums(Path(proj["original_snapshot"]))
+
+        if not ws_has_changes:
+            st.warning(
+                "No patches have been applied to this workspace yet. Click **Apply to Workspace** on a `PROPOSED` patch above before re-scanning or pushing to GitHub."
+            )
+        st.caption(f"Active disposable workspace: `{job['workspace_root']}` (original snapshot remains untouched).")
+
+        wa1, wa2 = st.columns(2)
+        if wa1.button("🔄 Re-Scan Patched Workspace", type="primary", disabled=not ws_has_changes):
+            try:
+                new_job = job_service.rescan_workspace(
+                    job["job_id"],
+                    timeout_seconds=int(st.session_state.scan_timeout),
+                )
+                remaining = len(store.get_findings(new_job["job_id"]))
+                st.session_state.active_job_id = new_job["job_id"]
+                _set_flash(
+                    "success" if remaining == 0 else "info",
+                    f"Re-scanned patched workspace as `{new_job['job_id']}`: **{remaining}** remaining finding(s).",
+                )
+                st.session_state._pending_screen = SCREENS[3]
+                st.session_state._pz_scroll_top = True
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Workspace re-scan failed: {exc}")
+
+        try:
+            zip_bytes = job_service.export_workspace_zip(job["job_id"])
+            wa2.download_button(
+                "📦 Download Patched Project (.zip)",
+                data=zip_bytes,
+                file_name=f"patchzero-patched-{job['job_id']}.zip",
+                mime="application/zip",
+            )
+        except Exception as exc:
+            wa2.warning(f"Export unavailable: {exc}")
+
+        if proj and proj["source_type"] == "github":
+            with st.expander("🚀 Commit & Push Patched Code to GitHub", expanded=True):
+                push_choice = st.radio(
+                    "GitHub Push Option",
+                    [
+                        "Push directly to main branch",
+                        "Create branch & Pull Request",
+                    ],
+                    horizontal=True,
+                    key="gh_push_mode",
+                )
+                is_direct = push_choice.startswith("Push directly")
+                if is_direct:
+                    gh_branch = st.text_input(
+                        "Target Branch",
+                        value="main",
+                        key="gh_direct_branch",
+                    )
+                    gh_base = gh_branch
+                    gh_pr_title = ""
+                else:
+                    col_b1, col_b2 = st.columns(2)
+                    gh_branch = col_b1.text_input(
+                        "New / Feature Branch Name",
+                        value="patchzero-fixes",
+                        key="gh_push_branch",
+                    )
+                    gh_base = col_b2.text_input(
+                        "Base Branch (PR target)",
+                        value="main",
+                        key="gh_push_base",
+                    )
+                    gh_pr_title = st.text_input(
+                        "Pull Request Title",
+                        value="Apply verified PatchZero security fixes",
+                        key="gh_pr_title",
+                    )
+
+                gh_msg = st.text_input(
+                    "Commit Message",
+                    value="Apply verified PatchZero security fixes",
+                    key="gh_push_msg",
+                )
+                gh_confirm = st.checkbox(
+                    f"I confirm committing and pushing the patched workspace to `{proj['source_ref_redacted']}`",
+                    value=False,
+                    key="gh_push_confirm",
+                )
+                btn_label = (
+                    f"Commit & Push Directly to `{gh_branch.strip() or 'main'}`"
+                    if is_direct
+                    else f"Push Branch `{gh_branch.strip() or 'patchzero-fixes'}` & Prepare Pull Request"
+                )
+                if st.button(btn_label, disabled=(not gh_confirm or not ws_has_changes), key="gh_push_btn"):
+                    try:
+                        res = job_service.push_workspace_to_github(
+                            job["job_id"],
+                            branch=gh_branch,
+                            commit_message=gh_msg,
+                            push_mode="direct" if is_direct else "branch_pr",
+                            base_branch=gh_base,
+                            pr_title=gh_pr_title or gh_msg,
+                        )
+                        level = "success" if res.get("pushed") else "info"
+                        _set_section_flash("gh_push", level, res.get("message", "GitHub push finished."))
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"GitHub push failed: {exc}")
+                _render_section_flash("gh_push")
 
 
 # ---------------------------------------------------------------------------
@@ -622,14 +848,18 @@ elif selected_screen == SCREENS[6]:
         for p in patches:
             if p["status"] == "APPLIED":
                 if st.button(f"✅ Run Verification Gates for {p['patch_id']}", key=f"ver_{p['patch_id']}"):
-                    job_service.verify_patch(p["patch_id"])
+                    ver = job_service.verify_patch(p["patch_id"])
+                    _set_flash(
+                        "success" if ver["final_status"] == "VERIFIED" else "warning",
+                        f"Verification `{ver['final_status']}` for patch `{p['patch_id']}`.",
+                    )
                     st.rerun()
 
         vers = store.list_verifications(job["job_id"])
         if not vers:
             st.info("No verifications executed yet.")
         else:
-            for v in vers:
+            for v in reversed(vers):
                 st.subheader(f"Patch `{v['patch_id']}` → Final Status: `{v['final_status']}`")
                 c1, c2, c3 = st.columns(3)
                 c1.metric("Security Re-Check", v["reattack_status"])

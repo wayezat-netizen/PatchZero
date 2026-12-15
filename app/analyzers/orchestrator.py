@@ -96,7 +96,7 @@ def build_coverage(profile: ProjectProfile, adapters: list[AnalyzerAdapter], run
             "coverage_ratio": round(len(files_analyzed) / file_count, 3) if file_count else 0.0,
             "analyzers": per_analyzer,
             "status": status,
-            "patch_capable": bool(files_analyzed and language in {"python", "html"}),
+            "patch_capable": bool(files_analyzed and language in {"python", "html", "javascript", "typescript"}),
         }
     return {
         "languages": rows,
