@@ -222,14 +222,15 @@ def _try_general_deterministic_patch(
                     f"Parameterize SQL query in {conn_expr}.execute() using '?' bind placeholder.",
                     "SQL metacharacters in user input cannot modify query structure.",
                 )
-        # 4b. Multi-line or variable SQL query built with f-string placeholders passed to .execute(var)
+        # 4b. Multi-line or single-line variable SQL query built with f-string placeholders passed to .execute(var)
         var_query_re = re.compile(
-            r"""^([ \t]*)(\w+)\s*=\s*\(\s*\n?((?:[ \t]*f?["'][^\n]*["']\s*\n?)+)[ \t]*\)\s*\n([ \t]*(?:[A-Za-z_][\w.,\s]*=\s*)?)([\w.()]+)\.execute\(\s*\2\s*\)""",
+            r"""^([ \t]*)(\w+)\s*=\s*(?:\(\s*\n?((?:[ \t]*f?["'][^\n]*["']\s*\n?)+)[ \t]*\)|((?:f?["'][^\n"']*["'][ \t]*)+))\s*\n(?:[ \t]*#[^\n]*\n)*([ \t]*(?:(?:return\s+)?[A-Za-z_][\w.,\s]*=\s*|return\s+)?)([\w.()]+)\.execute\(\s*\2\s*\)""",
             re.MULTILINE,
         )
         qmatch = var_query_re.search(file_content)
         if qmatch:
-            q_indent, q_var, q_lines_raw, e_prefix, conn_expr = qmatch.groups()
+            q_indent, q_var, q_multiline, q_singleline, e_prefix, conn_expr = qmatch.groups()
+            q_lines_raw = q_multiline if q_multiline is not None else q_singleline
             params: list[str] = []
             def _sub_placeholder(m: re.Match[str]) -> str:
                 params.append(m.group(1).strip())
@@ -239,10 +240,12 @@ def _try_general_deterministic_patch(
                 cleaned_lines = re.sub(r"""(?<=\s)f(?=["'])""", "", cleaned_lines)
                 cleaned_lines = re.sub(r"""^([ \t]*)f(?=["'])""", r"\1", cleaned_lines, flags=re.MULTILINE)
                 param_tuple = f"({params[0]},)" if len(params) == 1 else f"({', '.join(params)})"
+                if q_multiline is not None:
+                    q_assign = f"{q_indent}{q_var} = (\n{cleaned_lines.rstrip()}\n{q_indent})"
+                else:
+                    q_assign = f"{q_indent}{q_var} = {cleaned_lines.strip()}"
                 replacement = (
-                    f"{q_indent}{q_var} = (\n"
-                    f"{cleaned_lines.rstrip()}\n"
-                    f"{q_indent})\n"
+                    f"{q_assign}\n"
                     f"{e_prefix}{conn_expr}.execute({q_var}, {param_tuple})"
                 )
                 updated = file_content[: qmatch.start()] + replacement + file_content[qmatch.end() :]
@@ -396,6 +399,29 @@ def _try_general_deterministic_patch(
                     "Disable shell=True and pass user input as an explicit argv element instead of a shell command string.",
                     "Shell metacharacters in user input cannot execute additional OS commands.",
                 )
+        # 10b-lit. Static literal command string with shell=True -> argv list with shell=False
+        sub_lit_re = re.compile(
+            r"""(subprocess\.(?:check_output|run|Popen)\(\s*)(["'])([^"'\n;&|`$<>]+)\2(,\s*[^)\n]*?)shell\s*=\s*True([^)\n]*\))"""
+        )
+        m_lit = sub_lit_re.search(file_content)
+        if m_lit:
+            import shlex
+            prefix, _q, cmd_str, mid, tail = m_lit.groups()
+            try:
+                argv_parts = shlex.split(cmd_str)
+            except ValueError:
+                argv_parts = []
+            if argv_parts:
+                argv_expr = json.dumps(argv_parts)
+                replacement = f"{prefix}{argv_expr}{mid}shell=False{tail}"
+                updated = file_content[: m_lit.start()] + replacement + file_content[m_lit.end() :]
+                diff = _make_unified_diff(rel_path, file_content, updated)
+                if diff:
+                    return (
+                        diff,
+                        "Replace shell=True command string with an explicit argument list and shell=False.",
+                        "Subprocess executes directly without invoking an intermediate shell.",
+                    )
 
     # 10c. General Python path traversal with open(os.path.join(BASE, expr)) (CWE-22)
     if rel_path.lower().endswith(".py") and ("CWE-22" in cwe_set or "path" in low_title or "traversal" in low_title):
@@ -491,6 +517,19 @@ def _try_general_deterministic_patch(
                     diff,
                     "Replace unsafe '.innerHTML' assignment with '.textContent' to prevent DOM XSS.",
                     "Untrusted strings are rendered as plain text instead of parsed as HTML.",
+                )
+
+    # 12b. JS/TS unsafe eval() -> JSON.parse() (CWE-95)
+    if rel_path.lower().endswith((".js", ".jsx", ".ts", ".tsx")) and ("CWE-95" in cwe_set or "eval" in low_title or "code execution" in low_title):
+        js_eval_re = re.compile(r"(?<![.\w])eval\s*\(([^)\n]+)\)")
+        if js_eval_re.search(file_content):
+            updated = js_eval_re.sub(r"JSON.parse(\1)", file_content, count=1)
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "Replace unsafe eval() with JSON.parse() so untrusted input is parsed as data rather than executed as code.",
+                    "Arbitrary JavaScript code execution via eval() is blocked.",
                 )
 
     # 13. Python weak hash md5/sha1 -> sha256 (CWE-327 / CWE-916)
