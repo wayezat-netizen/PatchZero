@@ -204,7 +204,7 @@ def _try_general_deterministic_patch(
                 "Session cookie includes HttpOnly and SameSite=Lax attributes.",
             )
 
-    # 4. SQLi f-string on single-line execute(f"SELECT ... WHERE col = '{var}'") (CWE-89)
+    # 4. SQLi f-string on single-line execute(f"SELECT ... WHERE col = '{var}'") or query variable (CWE-89)
     if "CWE-89" in cwe_set or "sql" in low_title:
         fstr_pattern = re.compile(
             r"""([\w.()]+)\.execute\(\s*f(["'])(SELECT\s+[^"'\n]+\s+WHERE\s+\w+\s*=\s*)['"]\{(\w+)\}['"]\2\s*\)""",
@@ -222,6 +222,37 @@ def _try_general_deterministic_patch(
                     f"Parameterize SQL query in {conn_expr}.execute() using '?' bind placeholder.",
                     "SQL metacharacters in user input cannot modify query structure.",
                 )
+        # 4b. Multi-line or variable SQL query built with f-string placeholders passed to .execute(var)
+        var_query_re = re.compile(
+            r"""^([ \t]*)(\w+)\s*=\s*\(\s*\n?((?:[ \t]*f?["'][^\n]*["']\s*\n?)+)[ \t]*\)\s*\n([ \t]*(?:[A-Za-z_][\w.,\s]*=\s*)?)([\w.()]+)\.execute\(\s*\2\s*\)""",
+            re.MULTILINE,
+        )
+        qmatch = var_query_re.search(file_content)
+        if qmatch:
+            q_indent, q_var, q_lines_raw, e_prefix, conn_expr = qmatch.groups()
+            params: list[str] = []
+            def _sub_placeholder(m: re.Match[str]) -> str:
+                params.append(m.group(1).strip())
+                return "?"
+            cleaned_lines = re.sub(r"""(['"])\{([A-Za-z_]\w*)\}\1""", _sub_placeholder, q_lines_raw)
+            if params:
+                cleaned_lines = re.sub(r"""(?<=\s)f(?=["'])""", "", cleaned_lines)
+                cleaned_lines = re.sub(r"""^([ \t]*)f(?=["'])""", r"\1", cleaned_lines, flags=re.MULTILINE)
+                param_tuple = f"({params[0]},)" if len(params) == 1 else f"({', '.join(params)})"
+                replacement = (
+                    f"{q_indent}{q_var} = (\n"
+                    f"{cleaned_lines.rstrip()}\n"
+                    f"{q_indent})\n"
+                    f"{e_prefix}{conn_expr}.execute({q_var}, {param_tuple})"
+                )
+                updated = file_content[: qmatch.start()] + replacement + file_content[qmatch.end() :]
+                diff = _make_unified_diff(rel_path, file_content, updated)
+                if diff:
+                    return (
+                        diff,
+                        f"Parameterize SQL query variable '{q_var}' with '?' bind placeholders in {conn_expr}.execute().",
+                        "SQL metacharacters in user input cannot alter query logic.",
+                    )
 
     # 5. Missing security headers hook (CWE-693)
     if ("CWE-693" in cwe_set or "security headers" in low_title) and "def _after_request" in file_content and 'response.headers["X-Content-Type-Options"]' not in file_content and 'response.headers.setdefault("X-Content-Type-Options"' not in file_content:
@@ -390,6 +421,29 @@ def _try_general_deterministic_patch(
                     "Resolve the requested path and enforce base-directory containment with os.path.commonpath() before opening.",
                     "Directory traversal paths outside the allowed folder are rejected with 403.",
                 )
+        # Also handle two-step `target_var = os.path.join(base_expr, name_expr)` before open()
+        assign_join_re = re.compile(
+            r"""^([ \t]*)(\w+)\s*=\s*os\.path\.join\(\s*([^,\n]+?)\s*,\s*([^\n]+?)\s*\)\s*$""",
+            re.MULTILINE,
+        )
+        m2 = assign_join_re.search(file_content)
+        if m2 and "commonpath(" not in file_content and "is_relative_to(" not in file_content:
+            indent, target_var, base_expr, name_expr = m2.groups()
+            reject_stmt = "abort(403, description=\"Invalid path.\")" if "abort(" in file_content else "return (\"Forbidden\", 403)"
+            replacement = (
+                f"{indent}_base = os.path.realpath({base_expr})\n"
+                f"{indent}{target_var} = os.path.realpath(os.path.join(_base, {name_expr}))\n"
+                f"{indent}if os.path.commonpath([_base, {target_var}]) != _base:\n"
+                f"{indent}    {reject_stmt}"
+            )
+            updated = file_content[: m2.start()] + replacement + file_content[m2.end() :]
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    f"Canonicalize {target_var} with os.path.realpath() and enforce base-directory containment with os.path.commonpath().",
+                    "Directory traversal paths outside the base directory are rejected with 403.",
+                )
 
     # 10d. General Python reflected HTML XSS concatenation: return "<tag>" + expr + "</tag>" (CWE-79)
     if rel_path.lower().endswith(".py") and ("CWE-79" in cwe_set or "xss" in low_title or "html" in low_title):
@@ -519,8 +573,27 @@ def _try_general_deterministic_patch(
                 "Authentication cookies resist script access and cross-site request forgery.",
             )
 
-    # 18. Flask vulnerable pin in requirements.txt (CWE-1104)
-    if Path(rel_path).name.lower().startswith("requirements") and ("flask" in low_title or "CWE-1104" in cwe_set):
+    # 18. Outdated Python dependency pins in requirements*.txt (CWE-1104)
+    if Path(rel_path).name.lower().startswith("requirements") and ("CWE-1104" in cwe_set or "outdated" in low_title or "flask" in low_title):
+        pkg_match = re.search(
+            r"outdated\s+python\s+package\s+([A-Za-z0-9_.-]+)\s*\([^<]*<\s*([0-9]+(?:\.[0-9]+)*)\)",
+            title,
+            re.IGNORECASE,
+        )
+        if pkg_match:
+            pkg_name, min_ver = pkg_match.groups()
+            pkg_re = re.compile(
+                rf"^([ \t]*{re.escape(pkg_name)}(?:\[[a-z0-9_,.-]+\])?[ \t]*(?:==|>=)[ \t]*)([0-9][0-9a-zA-Z._-]*)([ \t]*(?:#.*)?)$",
+                re.IGNORECASE | re.MULTILINE,
+            )
+            updated = pkg_re.sub(rf"\g<1>{min_ver}\g<3>", file_content, count=1)
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    f"Upgrade {pkg_name} pin to {min_ver} to remediate the known vulnerability.",
+                    f"Requirements pin references a patched {pkg_name} release (>= {min_ver}).",
+                )
         flask_re = re.compile(r"^([ \t]*flask(?:\[[a-z0-9_,.-]+\])?[ \t]*(?:==|>=)[ \t]*)(\d+)\.(\d+)\.(\d+)([ \t]*(?:#.*)?)$", re.IGNORECASE | re.MULTILINE)
         def _bump_flask(match: re.Match[str]) -> str:
             prefix, maj, mn, pt, suffix = match.groups()

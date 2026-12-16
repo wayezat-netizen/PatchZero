@@ -65,6 +65,21 @@ RULE_CWE_HINTS: dict[str, list[str]] = {
     'PZ-DEP-VULN': ['CWE-1104'],
     'PZ-PY-DEP-UNPINNED': ['CWE-1104'],
     'PZ-PY-DEP-VULN': ['CWE-1104'],
+    'PZ-HARDCODED-SECRET': ['CWE-798'],
+    'B105': ['CWE-798'],
+    'B106': ['CWE-798'],
+    'B107': ['CWE-798'],
+    'B201': ['CWE-489'],
+    'B301': ['CWE-502'],
+    'B303': ['CWE-327'],
+    'B307': ['CWE-95'],
+    'B324': ['CWE-327', 'CWE-916'],
+    'B501': ['CWE-295'],
+    'B506': ['CWE-502'],
+    'B602': ['CWE-78'],
+    'B605': ['CWE-78'],
+    'B608': ['CWE-89'],
+    'B701': ['CWE-79'],
 }
 
 LANGUAGE_ALIASES = {
@@ -80,7 +95,8 @@ LANGUAGE_ALIASES = {
     'cs': 'C#', 'c#': 'C#', 'c': 'C', 'h': 'C', 'cpp': 'C++', 'cc': 'C++', 'hpp': 'C++', 'c++': 'C++',
     'sql': 'SQL', 'sh': 'Shell', 'bash': 'Shell', 'zsh': 'Shell', 'shell': 'Shell',
     'yml': 'YAML', 'yaml': 'YAML', 'toml': 'TOML',
-    'txt': 'Plain text', 'plain text': 'Plain text',
+    'txt': 'Plain text', 'plain text': 'Plain text', 'text': 'Plain text',
+    'environment': 'Plain text', 'env': 'Plain text', 'requirements': 'Plain text',
 }
 
 PATCH_INSTRUCTIONS = (
@@ -557,8 +573,6 @@ def create_hub_app(settings: HubSettings | None = None, *, transport: httpx.Asyn
         language = LANGUAGE_ALIASES.get(finding.language.strip().lower()) or LANGUAGE_ALIASES.get(stem)
         if not language or _is_secret_rule(finding.ruleId):
             return SuggestionResponse(requestId=finding.requestId, supported=False, explanation='No safe automatic fix')
-        if any(redact_secrets(text) != text for text in (finding.excerpt, finding.findingTitle)):
-            return SuggestionResponse(requestId=finding.requestId, supported=False, explanation='No safe automatic fix')
 
         full_original = finding.fileContent if finding.fileContent else finding.excerpt
 
@@ -580,7 +594,7 @@ def create_hub_app(settings: HubSettings | None = None, *, transport: httpx.Asyn
             )
             return ver if ver.get('verified') else None
 
-        # 1. Try PatchZero deterministic general patcher first (fast, reproducible, verified whole-file)
+        # 1. Try PatchZero deterministic general patcher first (runs locally; never sends code to external LLMs)
         det = _try_deterministic_excerpt_fix(finding, safe_path)
         if det is not None:
             det_code, det_explanation = det
@@ -595,9 +609,24 @@ def create_hub_app(settings: HubSettings | None = None, *, transport: httpx.Asyn
                     verification=ver,
                 )
 
-        # 2. Fall back to configured code model when available
+        # 2. Fall back to configured code model when available (never send secrets to an external model)
+        if any(redact_secrets(text) != text for text in (finding.excerpt, finding.findingTitle)):
+            return SuggestionResponse(requestId=finding.requestId, supported=False, explanation='No safe automatic fix')
         url = config.model_url
         if not url:
+            # Offline/model-less fallback for Python eval() -> ast.literal_eval() when no LLM is configured
+            if language == 'Python' and finding.ruleId in {'PZ-CODE-EXEC', 'B307'} and re.search(r'(?<![.\w])eval\s*\(', finding.excerpt):
+                eval_fixed = re.sub(r'(?<![.\w])eval\s*\(', '__import__("ast").literal_eval(', finding.excerpt, count=1)
+                ver = validate_candidate(eval_fixed)
+                if ver is not None:
+                    return SuggestionResponse(
+                        requestId=finding.requestId,
+                        supported=True,
+                        proposedReplacement=eval_fixed,
+                        explanation='Replace unsafe eval() with ast.literal_eval() so only literal values are evaluated. (Verified statically: whole file parsed, issue resolved, no new issues · not runtime tested.)',
+                        provider='PatchZero Blue Team · deterministic',
+                        verification=ver,
+                    )
             return SuggestionResponse(requestId=finding.requestId, supported=False, explanation='No safe automatic fix')
         if slots.locked():
             raise HTTPException(503, 'The patch model is busy. Retry shortly.')

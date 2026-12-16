@@ -279,13 +279,13 @@ def verify_whole_file_patch(
                 })
 
         if target_rule_norm and before_counts:
-            # Also accept resolution if count of matching rule strictly decreased near the edited site
+            # Accept resolution when the matching rule count near the edited site strictly decreases
             before_target_count = sum(
                 1 for f in before_report.findings
                 if (finding_rule(f).lower() == target_rule_norm or target_rule_norm in finding_rule(f).lower())
                 and (line is None or f.location.start_line is None or abs(f.location.start_line - line) <= 8)
             )
-            issue_resolved = len(remaining_target) == 0 if before_target_count > 0 else len(remaining_target) == 0
+            issue_resolved = len(remaining_target) < before_target_count if before_target_count > 0 else len(remaining_target) == 0
         else:
             issue_resolved = len(remaining_target) == 0
 
