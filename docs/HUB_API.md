@@ -1,50 +1,45 @@
 # Connect PatchZero to PatchZeroHub
 
-PatchZeroHub sends an approved Python, JavaScript, or TypeScript code excerpt and a finding from its built-in checks. This API asks a code model to suggest a replacement, then returns the replacement and a short explanation. PatchZeroHub keeps it as a draft for a teammate to test and review. Findings outside the supported set go to manual review.
+PatchZero (`app/hub_api.py`) acts as PatchZeroHub's sole static scanning, fix-generation, and whole-file static verification engine.
 
-## Start the service
+## Endpoints
 
-Use Python 3.11 or newer. From the PatchZero checkout, install the standalone API dependencies into your virtual environment.
+All `/api/v1/hub/*` routes require `Authorization: Bearer <PATCHZERO_HUB_API_KEY>`:
+
+- `GET /api/v1/health` — readiness check (`configured`, `modelConfigured`, active `analyzers`, `runtimeSandbox: false`, `runtimeLabel: "not runtime tested"`).
+- `POST /api/v1/hub/scan` — scans submitted snapshot files in an ephemeral temp directory using PatchZero's `AnalyzerOrchestrator` (Semgrep + Bandit when installed on the host, plus PatchZero's non-executing built-in AST/pattern analyzer). Never executes code from the repo.
+- `POST /api/v1/hub/suggest` — proposes a fix (deterministic repo-agnostic patcher or optional configured LLM) and **only returns it** if the whole patched file parses, a re-scan no longer reports the target issue, and zero new issues appear. Otherwise returns `supported: false, explanation: "No safe automatic fix"`.
+- `POST /api/v1/hub/verify` — validates an original/patched file pair with the same whole-file parse + re-scan + regression gate, labeled `"not runtime tested"`.
+
+## Local single-command startup
+
+From `PatchZeroHub`, configure `PYTHON_AI_URL`, `PYTHON_AI_API_KEY`, `PATCHZERO_LOCAL_AI_REPO`, and `PATCHZERO_LOCAL_AI_PYTHON` in `backend/.env` (optionally `PATCHZERO_LOCAL_MODEL_SERVER` and `PATCHZERO_LOCAL_MODEL_FILE`), then run:
+
+```powershell
+npm run dev
+```
+
+Or run PatchZero standalone:
 
 ```powershell
 python -m pip install -r requirements-hub-api.txt
-```
-
-Run a local OpenAI-compatible model server such as Unsloth Studio or `llama-server`. Add these settings to PatchZero’s `.env`. Use a new randomly generated secret of at least 32 characters.
-
-```dotenv
-PATCHZERO_HUB_API_KEY=your-shared-secret
-PATCHZERO_HUB_MODEL_BASE_URL=http://127.0.0.1:8001/v1
-PATCHZERO_HUB_MODEL_ID=patchzero-coder
-PATCHZERO_HUB_MODEL_API_KEY=
-```
-
-Set the model ID to the exact alias your server exposes. The model endpoint needs to support JSON schema responses. Set the model API key only if that server requires one. Use a private, approved model endpoint because the model receives code excerpts.
-
-```powershell
+$env:PATCHZERO_HUB_API_KEY="<32+ char shared secret>"
 python -m uvicorn app.hub_api:app --host 127.0.0.1 --port 8765
 ```
 
-Interactive docs are at `http://127.0.0.1:8765/docs`. The suggestion endpoint is `POST /api/v1/hub/suggest` and requires `Authorization: Bearer <shared-secret>`. `GET /api/v1/health` reports whether the connection settings are present. A successful suggestion confirms live model inference.
+## Hosting in production
 
-## Configure PatchZeroHub
+Deploy `PatchZero` to a Linux Python 3.11+ service (Railway, Render, Fly.io, Cloud Run, or a VM):
 
-In PatchZeroHub’s `backend/.env`, set the URL and the same shared secret, then restart NestJS.
+1. Install `requirements-hub-api.txt` (and optionally `bandit` and `semgrep` in the container).
+2. Run `python -m uvicorn app.hub_api:app --host 0.0.0.0 --port $PORT`.
+3. Set `PATCHZERO_HUB_API_KEY` (32+ chars) and optional `PATCHZERO_HUB_MODEL_BASE_URL` / `PATCHZERO_HUB_MODEL_ID` / `PATCHZERO_HUB_MODEL_API_KEY`.
+4. Point PatchZeroHub's `PYTHON_AI_URL=https://<patchzero-host>/api/v1/hub/suggest` (or `PATCHZERO_ENGINE_URL`) and `PYTHON_AI_API_KEY` at the hosted HTTPS service.
 
-```dotenv
-PYTHON_AI_URL=http://127.0.0.1:8765/api/v1/hub/suggest
-PYTHON_AI_API_KEY=your-shared-secret
-PYTHON_AI_TIMEOUT_MS=50000
-```
-
-The Hub gives its direct Unsloth adapter priority when `UNSLOTH_BASE_URL` is set. Leave that variable empty to use the PatchZero API path. In **Fix Review**, request a suggestion for a supported finding. Inspect the returned draft and have a teammate test and approve it in the Hub.
-
-For a hosted Hub, run the PatchZero API and model on a private network reachable from the NestJS service, or use an HTTPS service with the shared key. A hosted backend cannot reach the workstation through `127.0.0.1`. Use the `app.hub_api` entry point for the Hub connection. It processes text excerpts only and returns draft text.
+Untrusted repository code and tests are never executed by `hub_api.py`; all checks are labeled `not runtime tested`.
 
 ## Verification
 
 ```powershell
-python -m unittest discover -s app/tests -p test_hub_api_contract.py
+python -m pytest --noconftest app/tests/test_hub_api_contract.py app/tests/unit/test_member3_patches.py app/tests/unit/test_member2_findings.py app/tests/unit/test_member2_profiler.py -v
 ```
-
-For a live check, start with the pagination finding. Use test values below 1, above 100, and invalid input. Check the resulting draft against all three before recording passing evidence.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+from pathlib import Path
 import re
 from typing import Literal, Protocol
 
@@ -125,9 +126,15 @@ _CWE_GUIDANCE: dict[str, tuple[str, str]] = {
 def _make_unified_diff(rel_path: str, old_text: str, new_text: str) -> str:
     if old_text == new_text:
         return ""
+    old_lines = old_text.splitlines(keepends=True)
+    new_lines = new_text.splitlines(keepends=True)
+    if old_lines and not old_lines[-1].endswith("\n"):
+        old_lines[-1] += "\n"
+    if new_lines and not new_lines[-1].endswith("\n"):
+        new_lines[-1] += "\n"
     diff_lines = difflib.unified_diff(
-        old_text.splitlines(keepends=True),
-        new_text.splitlines(keepends=True),
+        old_lines,
+        new_lines,
         fromfile=f"a/{rel_path}",
         tofile=f"b/{rel_path}",
         n=3,
@@ -183,19 +190,19 @@ def _try_general_deterministic_patch(
     # 4. SQLi f-string on single-line execute(f"SELECT ... WHERE col = '{var}'") (CWE-89)
     if "CWE-89" in cwe_set or "sql" in low_title:
         fstr_pattern = re.compile(
-            r"""([ \t]*)(\w+)\.execute\(\s*f(["'])(SELECT\s+[^"']+\s+WHERE\s+\w+\s*=\s*)'\{(\w+)\}'(["'])\s*\)""",
+            r"""([\w.()]+)\.execute\(\s*f(["'])(SELECT\s+[^"'\n]+\s+WHERE\s+\w+\s*=\s*)['"]\{(\w+)\}['"]\2\s*\)""",
             re.IGNORECASE,
         )
         match = fstr_pattern.search(file_content)
         if match:
-            indent, conn_var, q1, sql_head, param_var, q2 = match.groups()
-            replacement = f'{indent}{conn_var}.execute({q1}{sql_head}?{q2}, ({param_var},))'
+            conn_expr, q1, sql_head, param_var = match.groups()
+            replacement = f'{conn_expr}.execute({q1}{sql_head}?{q1}, ({param_var},))'
             updated = file_content[: match.start()] + replacement + file_content[match.end() :]
             diff = _make_unified_diff(rel_path, file_content, updated)
             if diff:
                 return (
                     diff,
-                    f"Parameterize SQL query in {conn_var}.execute() using '?' bind placeholder.",
+                    f"Parameterize SQL query in {conn_expr}.execute() using '?' bind placeholder.",
                     "SQL metacharacters in user input cannot modify query structure.",
                 )
 
@@ -318,6 +325,77 @@ def _try_general_deterministic_patch(
                 "Shell metacharacters in filename cannot execute additional OS commands.",
             )
 
+    # 10b. General Python subprocess shell=True with "<cmd> " + var or f"<cmd> {var}" (CWE-78)
+    if rel_path.lower().endswith(".py") and ("CWE-78" in cwe_set or "shell" in low_title or "command" in low_title):
+        sub_concat_re = re.compile(
+            r"""(subprocess\.(?:check_output|run|Popen)\(\s*)(?:(["'])([A-Za-z0-9_.-]+)\s+\2\s*\+\s*([^,\n]+)|f(["'])([A-Za-z0-9_.-]+)\s+\{([^}\n]+)\}\5)(,\s*[^)\n]*?)shell\s*=\s*True([^)\n]*\))"""
+        )
+        m = sub_concat_re.search(file_content)
+        if m:
+            prefix, _q1, cmd1, arg1, _q2, cmd2, arg2, mid, tail = m.groups()
+            cmd_name = (cmd1 or cmd2 or "").strip()
+            arg_expr = (arg1 or arg2 or "").strip()
+            if cmd_name == "echo":
+                argv_expr = f'[__import__("sys").executable, "-c", "import sys; print(sys.argv[1])", {arg_expr}]'
+            else:
+                argv_expr = f'[{json.dumps(cmd_name)}, {arg_expr}]'
+            replacement = f"{prefix}{argv_expr}{mid}shell=False{tail}"
+            updated = file_content[: m.start()] + replacement + file_content[m.end() :]
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "Disable shell=True and pass user input as an explicit argv element instead of a shell command string.",
+                    "Shell metacharacters in user input cannot execute additional OS commands.",
+                )
+
+    # 10c. General Python path traversal with open(os.path.join(BASE, expr)) (CWE-22)
+    if rel_path.lower().endswith(".py") and ("CWE-22" in cwe_set or "path" in low_title or "traversal" in low_title):
+        open_join_re = re.compile(
+            r"""^([ \t]*)with\s+open\(\s*os\.path\.join\(\s*([^,\n]+?)\s*,\s*([^\n]+?)\s*\)\s*\)\s+as\s+(\w+)\s*:$""",
+            re.MULTILINE,
+        )
+        m = open_join_re.search(file_content)
+        if m:
+            indent, base_expr, name_expr, handle_var = m.groups()
+            replacement = (
+                f"{indent}_base = os.path.realpath({base_expr})\n"
+                f"{indent}_target = os.path.realpath(os.path.join(_base, {name_expr}))\n"
+                f"{indent}if os.path.commonpath([_base, _target]) != _base or not os.path.isfile(_target):\n"
+                f'{indent}    return ("Forbidden", 403)\n'
+                f"{indent}with open(_target) as {handle_var}:"
+            )
+            updated = file_content[: m.start()] + replacement + file_content[m.end() :]
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "Resolve the requested path and enforce base-directory containment with os.path.commonpath() before opening.",
+                    "Directory traversal paths outside the allowed folder are rejected with 403.",
+                )
+
+    # 10d. General Python reflected HTML XSS concatenation: return "<tag>" + expr + "</tag>" (CWE-79)
+    if rel_path.lower().endswith(".py") and ("CWE-79" in cwe_set or "xss" in low_title or "html" in low_title):
+        html_concat_re = re.compile(
+            r"""^([ \t]*)return\s+(["'][^"'\n]*<[a-zA-Z][^"'\n]*>[^"'\n]*["'])\s*\+\s*([^\n+]+?)\s*\+\s*(["'][^"'\n]*</[a-zA-Z][^"'\n]*>[^"'\n]*["'])\s*$""",
+            re.MULTILINE,
+        )
+        m = html_concat_re.search(file_content)
+        if m and "escape(" not in m.group(3):
+            indent, open_tag, expr, close_tag = m.groups()
+            replacement = (
+                f"{indent}import html\n"
+                f"{indent}return {open_tag} + html.escape(str({expr.strip()})) + {close_tag}"
+            )
+            updated = file_content[: m.start()] + replacement + file_content[m.end() :]
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "HTML-escape untrusted user input with html.escape() before interpolating it into an HTML response.",
+                    "Injected HTML tags and scripts are encoded as literal text.",
+                )
+
     # 11. IDOR in note_routes (CWE-639)
     if ("CWE-639" in cwe_set or "idor" in low_title) and "WHERE id = ?" in file_content and "owner_id = ?" not in file_content:
         updated = file_content.replace(
@@ -333,7 +411,7 @@ def _try_general_deterministic_patch(
             )
 
     # 12. JS/TS DOM XSS via .innerHTML (CWE-79)
-    if rel_path.lower().endswith((".js", ".jsx", ".ts", ".tsx")) and ("CWE-79" in cwe_set or "innerhtml" in low_title):
+    if rel_path.lower().endswith((".js", ".jsx", ".ts", ".tsx")) and ("CWE-79" in cwe_set or "innerhtml" in low_title or "xss" in low_title):
         if ".innerHTML =" in file_content or ".innerHTML=" in file_content:
             updated = re.sub(r"\.innerHTML\s*=", ".textContent =", file_content)
             diff = _make_unified_diff(rel_path, file_content, updated)
@@ -344,7 +422,117 @@ def _try_general_deterministic_patch(
                     "Untrusted strings are rendered as plain text instead of parsed as HTML.",
                 )
 
-    # 13. JS/TS hardcoded secret literal (CWE-798)
+    # 13. Python weak hash md5/sha1 -> sha256 (CWE-327 / CWE-916)
+    if rel_path.lower().endswith(".py") and ("CWE-327" in cwe_set or "CWE-916" in cwe_set or "hash" in low_title or "md5" in low_title or "sha-1" in low_title):
+        if re.search(r"\bhashlib\.(md5|sha1)\s*\(", file_content):
+            updated = re.sub(r"\bhashlib\.(md5|sha1)\s*\(", "hashlib.sha256(", file_content)
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "Upgrade deprecated hashlib.md5/sha1 call to hashlib.sha256.",
+                    "Weak MD5/SHA-1 digest algorithm is replaced with SHA-256.",
+                )
+
+    # 14. Python unsafe yaml.load -> yaml.safe_load (CWE-502)
+    if rel_path.lower().endswith(".py") and ("CWE-502" in cwe_set or "yaml" in low_title or "deserializ" in low_title):
+        if re.search(r"\byaml\.load\s*\((?![^)]*SafeLoader)", file_content):
+            updated = re.sub(r"\byaml\.load\s*\(", "yaml.safe_load(", file_content)
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "Replace unsafe yaml.load() with yaml.safe_load() to block arbitrary object execution.",
+                    "YAML parsing restricts loading to standard safe types.",
+                )
+
+    # 15. Python pagination bounds (PZ-PY-PAGINATION)
+    if rel_path.lower().endswith(".py") and ("pagination" in low_title or "page size" in low_title):
+        pag_re = re.compile(r"^([ \t]*)def\s+page_size\s*\(\s*raw\s*\)\s*:\s*\n([ \t]+)return\s+int\s*\(\s*raw\s*\)\s*$", re.MULTILINE)
+        m = pag_re.search(file_content)
+        if m:
+            indent, body = m.groups()
+            step = body[len(indent):] or "    "
+            replacement = (
+                f"{indent}def page_size(raw):\n"
+                f"{body}try:\n"
+                f"{body}{step}return max(1, min(100, int(raw)))\n"
+                f"{body}except (TypeError, ValueError):\n"
+                f"{body}{step}return 25"
+            )
+            updated = file_content[: m.start()] + replacement + file_content[m.end() :]
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "Clamp requested page size between 1 and 100 and fall back to 25 on invalid values.",
+                    "Page size input is bounded to [1, 100] without raising on malformed input.",
+                )
+
+    # 16. TLS certificate verification disabled (CWE-295)
+    if "CWE-295" in cwe_set or "tls" in low_title or "certificate" in low_title:
+        if rel_path.lower().endswith(".py") and re.search(r"verify\s*=\s*False", file_content):
+            updated = re.sub(r"verify\s*=\s*False", "verify=True", file_content)
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "Enable HTTPS TLS certificate verification (verify=True).",
+                    "Outbound HTTPS requests validate server certificates.",
+                )
+        if rel_path.lower().endswith((".js", ".jsx", ".ts", ".tsx")) and re.search(r"rejectUnauthorized\s*:\s*false", file_content, re.IGNORECASE):
+            updated = re.sub(r"rejectUnauthorized\s*:\s*false", "rejectUnauthorized: true", file_content, flags=re.IGNORECASE)
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "Enable TLS certificate verification (rejectUnauthorized: true).",
+                    "TLS client validates server certificates.",
+                )
+
+    # 17. JS/TS cookie security flags (CWE-614)
+    if rel_path.lower().endswith((".js", ".jsx", ".ts", ".tsx")) and ("CWE-614" in cwe_set or "cookie" in low_title):
+        updated = re.sub(r"httpOnly\s*:\s*false", "httpOnly: true", file_content, flags=re.IGNORECASE)
+        updated = re.sub(r"sameSite\s*:\s*['\"]lax['\"]", "sameSite: 'strict'", updated, flags=re.IGNORECASE)
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Enforce httpOnly: true and sameSite: 'strict' on session cookies.",
+                "Authentication cookies resist script access and cross-site request forgery.",
+            )
+
+    # 18. Flask vulnerable pin in requirements.txt (CWE-1104)
+    if Path(rel_path).name.lower().startswith("requirements") and ("flask" in low_title or "CWE-1104" in cwe_set):
+        flask_re = re.compile(r"^([ \t]*flask(?:\[[a-z0-9_,.-]+\])?[ \t]*(?:==|>=)[ \t]*)(\d+)\.(\d+)\.(\d+)([ \t]*(?:#.*)?)$", re.IGNORECASE | re.MULTILINE)
+        def _bump_flask(match: re.Match[str]) -> str:
+            prefix, maj, mn, pt, suffix = match.groups()
+            ver = (int(maj), int(mn), int(pt))
+            if ver < (2, 3, 2):
+                return f"{prefix}2.3.2{suffix}"
+            return match.group(0)
+        updated = flask_re.sub(_bump_flask, file_content)
+        diff = _make_unified_diff(rel_path, file_content, updated)
+        if diff:
+            return (
+                diff,
+                "Upgrade Flask pin to 2.3.2 to remediate CVE-2023-30861.",
+                "Requirements pin references a patched Flask release.",
+            )
+
+    # 19. Python DEBUG = True -> DEBUG = False (CWE-489)
+    if rel_path.lower().endswith(".py") and ("CWE-489" in cwe_set or "debug" in low_title):
+        if re.search(r"^\s*DEBUG\s*=\s*True\s*$", file_content, re.MULTILINE):
+            updated = re.sub(r"^(\s*DEBUG\s*=\s*)True(\s*)$", r"\1False\2", file_content, flags=re.MULTILINE)
+            diff = _make_unified_diff(rel_path, file_content, updated)
+            if diff:
+                return (
+                    diff,
+                    "Disable DEBUG mode in Python configuration.",
+                    "Debug mode is disabled outside isolated local development.",
+                )
+
+    # 20. JS/TS hardcoded secret literal (CWE-798)
     if rel_path.lower().endswith((".js", ".jsx", ".ts", ".tsx")) and ("CWE-798" in cwe_set or "secret" in low_title):
         js_secret_re = re.compile(
             r"""^([ \t]*(?:const|let)\s+([A-Z0-9_]*(?:SECRET|API_KEY|JWT_SECRET|PASSWORD|TOKEN)[A-Z0-9_]*)\s*=\s*)(["'])[^"'\n]{6,}\3(.*)$""",

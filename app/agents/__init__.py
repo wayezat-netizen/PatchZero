@@ -1,7 +1,10 @@
 """PatchZero Member 3 agent package: LLM provider, Planner, Red-Team, Blue-Team, and LangGraph."""
 
 from app.agents.blue_team import propose_patch_for_finding
-from app.agents.graph import build_patchzero_graph
+try:
+    from app.agents.graph import build_patchzero_graph
+except ModuleNotFoundError:  # pragma: no cover - optional when running standalone hub_api without langgraph
+    build_patchzero_graph = None  # type: ignore[assignment]
 from app.agents.llm_provider import (
     BlueTeamOutput,
     LLMProvider,
