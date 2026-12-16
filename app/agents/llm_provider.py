@@ -8,12 +8,15 @@ import os
 import re
 from typing import Literal, Protocol
 
+from urllib.parse import urlparse
+
 from pydantic import BaseModel, Field, ValidationError
 import requests
 
 from app.agents.prompts import (
     BLUE_TEAM_PROMPT_VERSION,
     TRIAGE_PROMPT_VERSION,
+    build_advisory_blue_team_messages,
     build_blue_team_messages,
     build_triage_messages,
 )
@@ -70,6 +73,20 @@ class LLMProvider(Protocol):
         allowed_file: str,
         file_content: str,
         evidence_summary: str,
+        previous_failure: str | None = None,
+    ) -> BlueTeamOutput: ...
+
+    def propose_advisory_patch(
+        self,
+        *,
+        title: str,
+        cwe_ids: list[str],
+        target_url: str,
+        method: str,
+        parameter: str | None,
+        rule_id: str | None,
+        evidence_summary: str,
+        remediation_hint: str = "",
         previous_failure: str | None = None,
     ) -> BlueTeamOutput: ...
 
@@ -366,6 +383,167 @@ def _try_general_deterministic_patch(
     return None
 
 
+def _sanitize_advisory_token(value: str | None, default: str) -> str:
+    """Keep only safe single-line characters from untrusted URL/parameter metadata."""
+    cleaned = re.sub(r"[^A-Za-z0-9_./:-]", "", (value or "").strip())
+    return cleaned[:64] or default
+
+
+def build_advisory_web_patch(
+    *,
+    title: str,
+    cwe_ids: list[str],
+    target_url: str,
+    method: str,
+    parameter: str | None,
+    rule_id: str | None,
+    remediation_hint: str = "",
+) -> tuple[str, str, str, list[str]]:
+    """Build a framework-neutral Before/After remediation guide for black-box Website URL findings."""
+    cwe_set = {c.upper() for c in cwe_ids}
+    low_rule = (rule_id or "").lower()
+    low_title = title.lower()
+    parsed = urlparse(target_url or "")
+    route_path = _sanitize_advisory_token(parsed.path or "/", "/")
+    param_name = _sanitize_advisory_token(parameter, "q")
+    is_https = parsed.scheme.lower() == "https"
+
+    if "missing-security-headers" in low_rule or "CWE-693" in cwe_set or "security headers" in low_title:
+        hsts_line = '+ Strict-Transport-Security: max-age=31536000; includeSubDomains\n' if is_https else ""
+        guide = (
+            f"# Endpoint: {method} {route_path}\n"
+            "# Where to apply: Global HTTP response middleware or reverse proxy (Nginx / Apache / CDN)\n"
+            "- HTTP responses omit defensive security headers\n"
+            "+ X-Content-Type-Options: nosniff\n"
+            "+ X-Frame-Options: DENY\n"
+            "+ Content-Security-Policy: default-src 'self'\n"
+            "+ Referrer-Policy: strict-origin-when-cross-origin\n"
+            f"{hsts_line}"
+        )
+        return (
+            guide,
+            f"Endpoint {route_path} omits defensive HTTP response headers. Add them in your global response middleware or web server/reverse proxy config.",
+            "Every HTTP response carries standard clickjacking, MIME-sniffing, and script-policy protections.",
+            ["Adjust Content-Security-Policy directives if your frontend intentionally loads external scripts, fonts, or styles."],
+        )
+
+    if "insecure-cookie-flags" in low_rule or "CWE-614" in cwe_set or "CWE-1004" in cwe_set or "cookie" in low_title:
+        secure_note = "+ Set-Cookie attribute: Secure (required over HTTPS)\n" if is_https else "+ Set-Cookie attribute: Secure (enable once deployed on HTTPS)\n"
+        guide = (
+            f"# Endpoint: {method} {route_path}\n"
+            "# Where to apply: Session / authentication cookie configuration in your backend framework\n"
+            "- Set-Cookie issued without HttpOnly, SameSite, or Secure attributes\n"
+            "+ Set-Cookie attribute: HttpOnly (blocks document.cookie JS access)\n"
+            "+ Set-Cookie attribute: SameSite=Lax (mitigates cross-site request forgery)\n"
+            f"{secure_note}"
+        )
+        return (
+            guide,
+            f"Session cookies returned by {route_path} are missing defensive attributes. Enforce HttpOnly, SameSite=Lax, and Secure in your session cookie settings.",
+            "Session cookies cannot be read via client-side scripts and are protected against cross-site transmission.",
+            ["If your app uses cross-site SSO flows, review whether SameSite=Lax or SameSite=None; Secure is required."],
+        )
+
+    if "form-missing-csrf" in low_rule or "CWE-352" in cwe_set or "csrf" in low_title:
+        guide = (
+            f"# Endpoint: POST {route_path}\n"
+            "# Where to apply: HTML form template & server-side POST handler for this endpoint\n"
+            f'- <form method="POST" action="{route_path}"> (no anti-CSRF token field)\n'
+            f'+ <form method="POST" action="{route_path}">\n'
+            '+   <input type="hidden" name="csrf_token" value="<per-session-csrf-token>" />\n'
+            "+ Server handler: validate submitted csrf_token against session token before processing POST; reject mismatches with HTTP 400/403\n"
+        )
+        return (
+            guide,
+            f"The POST form targeting {route_path} lacks a visible anti-CSRF token. Include a per-session CSRF token in the form and verify it server-side on submission.",
+            "Cross-site forged POST requests without a valid session-bound CSRF token are rejected.",
+            ["Ensure session cookies also use SameSite=Lax/Strict for defense in depth."],
+        )
+
+    if "insecure-cors" in low_rule or "CWE-942" in cwe_set or "cors" in low_title:
+        guide = (
+            f"# Endpoint: {method} {route_path} (Header: Origin)\n"
+            "# Where to apply: CORS middleware or API gateway / reverse proxy rules\n"
+            "- Access-Control-Allow-Origin reflects any request Origin or uses '*' with Access-Control-Allow-Credentials: true\n"
+            "+ Validate incoming Origin against an explicit trusted allowlist (exact scheme + host + port)\n"
+            "+ Only set Access-Control-Allow-Origin for allowlisted origins and add 'Vary: Origin'\n"
+            "+ Never combine Access-Control-Allow-Origin: * with Access-Control-Allow-Credentials: true\n"
+        )
+        return (
+            guide,
+            f"Endpoint {route_path} returned an overly permissive CORS policy. Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins.",
+            "Untrusted third-party sites cannot read authenticated API responses cross-origin.",
+            ["If the endpoint is strictly public and unauthenticated, omit Access-Control-Allow-Credentials."],
+        )
+
+    if "reflected-xss" in low_rule or "CWE-79" in cwe_set or "xss" in low_title:
+        guide = (
+            f"# Endpoint: {method} {route_path} (Parameter: '{param_name}')\n"
+            "# Where to apply: Backend view/controller or HTML template rendering this parameter\n"
+            f"- Unescaped reflection of '{param_name}' directly into HTML response (raw output / unsafe template filter)\n"
+            f"+ HTML-escape '{param_name}' before rendering in HTML body/attributes (enable framework auto-escaping or html-encode special chars < > & \" ')\n"
+            "+ If inserted into DOM via JavaScript, assign with element.textContent instead of innerHTML\n"
+            "+ Add Content-Security-Policy header (e.g. default-src 'self') as defense-in-depth\n"
+        )
+        return (
+            guide,
+            f"Query parameter '{param_name}' on {route_path} is reflected unescaped in HTML. HTML-encode the value in whichever handler or template renders this endpoint.",
+            "Injected HTML/script characters in the parameter are rendered as harmless text rather than executable markup.",
+            ["Also avoid raw/unescaped template filters on any user-controlled search or query inputs."],
+        )
+
+    if "open-redirect" in low_rule or "external-redirect" in low_rule or "CWE-601" in cwe_set or "redirect" in low_title:
+        guide = (
+            f"# Endpoint: {method} {route_path} (Parameter: '{param_name}')\n"
+            "# Where to apply: Redirect handler / login-return controller serving this route\n"
+            f"- Redirect directly to raw '{param_name}' value from request\n"
+            f"+ Parse '{param_name}' and allow ONLY local relative paths (starts with '/' and NOT '//', with empty scheme and host)\n"
+            "+ If external redirects are required, validate destination host against an explicit domain allowlist; otherwise fall back to '/'\n"
+        )
+        return (
+            guide,
+            f"Parameter '{param_name}' on {route_path} allows redirecting outside your site. Validate the redirect target to allow only local relative paths or allowlisted domains.",
+            "Phishing or external open-redirect URLs are blocked and fall back to a safe internal route.",
+            ["Reject protocol-relative URLs like '//evil.com' as well as full 'http(s)://' external URLs."],
+        )
+
+    if "verbose-error" in low_rule or "CWE-209" in cwe_set or "traceback" in low_title:
+        guide = (
+            f"# Endpoint: {method} {route_path}\n"
+            "# Where to apply: Global exception handler and application runtime config\n"
+            "- Interactive debug mode enabled or raw stack trace returned in HTTP response body\n"
+            "+ Disable framework debug mode in deployed environments\n"
+            "+ Log full exception details server-side only and return a generic error message (HTTP 400/500) to clients\n"
+        )
+        return (
+            guide,
+            f"Endpoint {route_path} exposed raw exception/debugger output. Disable debug mode and return a generic error payload while logging details server-side.",
+            "Internal stack traces, file paths, and framework internals are hidden from external callers.",
+            ["Verify debug flags are disabled across all environment configs and reverse proxies."],
+        )
+
+    primary_cwe = cwe_ids[0].upper() if cwe_ids else "CWE-Unknown"
+    _, fallback_rem = _CWE_GUIDANCE.get(
+        primary_cwe,
+        (
+            "Security control gap detected during black-box assessment.",
+            remediation_hint or "Validate untrusted input, apply output encoding, and enforce defensive HTTP controls.",
+        ),
+    )
+    guide = (
+        f"# Endpoint: {method} {route_path} ({primary_cwe})\n"
+        f"# Where to apply: Server handler or web server config serving {route_path}\n"
+        f"- Current behavior flagged by {rule_id or 'web_dast'}\n"
+        f"+ {fallback_rem}\n"
+    )
+    return (
+        guide,
+        f"Remediation guide for {method} {route_path}: {fallback_rem}",
+        "Applying the recommended server-side or proxy control mitigates the observed black-box finding.",
+        ["Black-box URL scans observe live HTTP responses only; apply this fix in the handler or server config serving this URL."],
+    )
+
+
 class MockLLMProvider:
     """Deterministic offline provider for tests and no-API-key demos (Spec Sec 15.2, 17.2)."""
 
@@ -535,6 +713,39 @@ class MockLLMProvider:
             expected_security_property="",
             assumptions=[],
             confidence="LOW",
+            needs_human=True,
+            provider=self.provider_name,
+            model=self.model_name,
+        )
+
+    def propose_advisory_patch(
+        self,
+        *,
+        title: str,
+        cwe_ids: list[str],
+        target_url: str,
+        method: str,
+        parameter: str | None,
+        rule_id: str | None,
+        evidence_summary: str,
+        remediation_hint: str = "",
+        previous_failure: str | None = None,
+    ) -> BlueTeamOutput:
+        diff, rationale, prop, assumptions = build_advisory_web_patch(
+            title=title,
+            cwe_ids=cwe_ids,
+            target_url=target_url,
+            method=method,
+            parameter=parameter,
+            rule_id=rule_id,
+            remediation_hint=remediation_hint,
+        )
+        return BlueTeamOutput(
+            unified_diff=diff,
+            rationale=rationale,
+            expected_security_property=prop,
+            assumptions=assumptions,
+            confidence="MEDIUM",
             needs_human=True,
             provider=self.provider_name,
             model=self.model_name,
@@ -753,6 +964,59 @@ class OpenAICompatibleLLMProvider:
                 messages.append({"role": "user", "content": f"Fix JSON schema error: {exc}"})
         raise LLMProviderError("Unreachable Blue-Team failure.")
 
+    def propose_advisory_patch(
+        self,
+        *,
+        title: str,
+        cwe_ids: list[str],
+        target_url: str,
+        method: str,
+        parameter: str | None,
+        rule_id: str | None,
+        evidence_summary: str,
+        remediation_hint: str = "",
+        previous_failure: str | None = None,
+    ) -> BlueTeamOutput:
+        redacted_evidence = redact_secrets(evidence_summary) or ""
+        messages = build_advisory_blue_team_messages(
+            title=title,
+            cwe_ids=cwe_ids,
+            target_url=target_url,
+            method=method,
+            parameter=parameter,
+            rule_id=rule_id,
+            evidence_summary=redacted_evidence,
+            remediation_hint=remediation_hint,
+            previous_failure=previous_failure,
+        )
+        for attempt in range(2):
+            data = self._chat_json(messages)
+            if isinstance(data, dict) and isinstance(data.get("unified_diff"), str):
+                data["unified_diff"] = _clean_unified_diff(data["unified_diff"])
+            try:
+                out = BlueTeamOutput(**data, provider=self.provider_name, model=self.model_name)
+                if not out.unified_diff.strip():
+                    diff, rationale, prop, assumptions = build_advisory_web_patch(
+                        title=title,
+                        cwe_ids=cwe_ids,
+                        target_url=target_url,
+                        method=method,
+                        parameter=parameter,
+                        rule_id=rule_id,
+                        remediation_hint=remediation_hint,
+                    )
+                    out.unified_diff = diff
+                    out.rationale = out.rationale or rationale
+                    out.expected_security_property = out.expected_security_property or prop
+                    out.assumptions = out.assumptions or assumptions
+                out.needs_human = True
+                return out
+            except ValidationError as exc:
+                if attempt == 1:
+                    raise LLMProviderError(f"Invalid Blue-Team advisory schema from LLM: {exc}") from exc
+                messages.append({"role": "user", "content": f"Fix JSON schema error: {exc}"})
+        raise LLMProviderError("Unreachable advisory Blue-Team failure.")
+
 
 PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "groq": {
@@ -875,6 +1139,44 @@ class FallbackLLMProvider:
                 allowed_file=allowed_file,
                 file_content=file_content,
                 evidence_summary=evidence_summary,
+                previous_failure=previous_failure,
+            )
+
+    def propose_advisory_patch(
+        self,
+        *,
+        title: str,
+        cwe_ids: list[str],
+        target_url: str,
+        method: str,
+        parameter: str | None,
+        rule_id: str | None,
+        evidence_summary: str,
+        remediation_hint: str = "",
+        previous_failure: str | None = None,
+    ) -> BlueTeamOutput:
+        try:
+            return self.primary.propose_advisory_patch(
+                title=title,
+                cwe_ids=cwe_ids,
+                target_url=target_url,
+                method=method,
+                parameter=parameter,
+                rule_id=rule_id,
+                evidence_summary=evidence_summary,
+                remediation_hint=remediation_hint,
+                previous_failure=previous_failure,
+            )
+        except LLMProviderError:
+            return self.fallback.propose_advisory_patch(
+                title=title,
+                cwe_ids=cwe_ids,
+                target_url=target_url,
+                method=method,
+                parameter=parameter,
+                rule_id=rule_id,
+                evidence_summary=evidence_summary,
+                remediation_hint=remediation_hint,
                 previous_failure=previous_failure,
             )
 

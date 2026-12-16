@@ -238,7 +238,7 @@ class JobService:
                 authorized = bool(scope.get("authorized", True))
                 flask_client = self._create_isolated_lab_client(job_id) if target_url == "testclient" else None
                 try:
-                    dast_report = WebDastScanner().scan(
+                    dast_report = WebDastScanner(timeout_seconds=max(8, min(timeout_seconds, 20))).scan(
                         target_url="http://127.0.0.1:5001" if target_url == "testclient" else target_url,
                         project_id=project["project_id"],
                         job_id=job_id,
@@ -262,14 +262,23 @@ class JobService:
                 job["analyzer_runs_json"] = [
                     {
                         "analyzer": "web_dast",
-                        "status": "COMPLETED",
+                        "status": "FAILED" if (not dast_report.discovered_urls and dast_report.stopped_reason) else "COMPLETED",
                         "version": "1.0",
                         "duration_ms": dast_report.duration_ms,
-                        "exit_code": 0,
+                        "exit_code": 1 if (not dast_report.discovered_urls and dast_report.stopped_reason) else 0,
                         "error_code": None,
                         "error": dast_report.stopped_reason,
+                        "error_guidance": dast_report.error_guidance,
                     }
                 ]
+                note_text = (
+                    f"Black-box DAST ({'active' if active_mode else 'passive'} mode): "
+                    f"{len(dast_report.discovered_urls)} page(s) crawled, "
+                    f"{dast_report.discovered_forms} form(s) inspected, "
+                    f"{dast_report.requests_made} HTTP request(s)."
+                )
+                if dast_report.stopped_reason:
+                    note_text += f" | {dast_report.stopped_reason}"
                 job["coverage_json"] = {
                     "languages": {
                         "http": {
@@ -284,23 +293,23 @@ class JobService:
                     "source_files": 0,
                     "excluded_or_unrecognized_files": 0,
                     "truncated": False,
-                    "note": (
-                        f"Black-box DAST ({'active' if active_mode else 'passive'} mode): "
-                        f"{len(dast_report.discovered_urls)} page(s) crawled, "
-                        f"{dast_report.discovered_forms} form(s) inspected, "
-                        f"{dast_report.requests_made} HTTP request(s)."
-                    ),
+                    "note": note_text,
                 }
                 self.store.save_job(job)
+                event_msg = (
+                    f"Web DAST ({'active' if active_mode else 'passive'}) completed: "
+                    f"{len(dast_report.discovered_urls)} URL(s), {len(findings_dicts)} finding(s)."
+                )
+                if dast_report.stopped_reason:
+                    event_msg += f" Reason: {dast_report.stopped_reason}"
+                if dast_report.error_guidance:
+                    event_msg += f" How to fix: {dast_report.error_guidance}"
                 self.store.append_event(
                     make_event(
                         job_id=job_id,
                         stage="SCAN",
-                        level="INFO",
-                        message=(
-                            f"Web DAST ({'active' if active_mode else 'passive'}) completed: "
-                            f"{len(dast_report.discovered_urls)} URL(s), {len(findings_dicts)} finding(s)."
-                        ),
+                        level="ERROR" if (not dast_report.discovered_urls and dast_report.stopped_reason) else ("WARNING" if dast_report.stopped_reason else "INFO"),
+                        message=event_msg,
                     )
                 )
             else:
@@ -507,16 +516,21 @@ class JobService:
         if job is None or project is None:
             raise KeyError("Associated job or project not found.")
 
-        ws_source = self.repo_root if project["source_type"] == "local_lab" else Path(project["original_snapshot"])
-        ws = self._get_or_create_workspace(
-            job["job_id"],
-            ws_source,
-            existing_workspace_root=job.get("workspace_root"),
-            existing_workspace_id=job.get("workspace_id"),
-        )
-        job["workspace_id"] = ws.workspace_id
-        job["workspace_root"] = str(ws.workspace_root)
-        self.store.save_job(job)
+        ws_root: Path | None = None
+        ws_id = ""
+        if project["source_type"] != "website_url":
+            ws_source = self.repo_root if project["source_type"] == "local_lab" else Path(project["original_snapshot"])
+            ws = self._get_or_create_workspace(
+                job["job_id"],
+                ws_source,
+                existing_workspace_root=job.get("workspace_root"),
+                existing_workspace_id=job.get("workspace_id"),
+            )
+            ws_root = ws.workspace_root
+            ws_id = ws.workspace_id
+            job["workspace_id"] = ws_id
+            job["workspace_root"] = str(ws_root)
+            self.store.save_job(job)
 
         if project["source_type"] == "local_lab":
             loc = finding.get("location") or {}
@@ -532,20 +546,21 @@ class JobService:
         attempt_no = len([p for p in self.store.list_patches(job["job_id"]) if p["finding_id"] == finding_id]) + 1
         patch = propose_patch_for_finding(
             finding=finding,
-            workspace_root=ws.workspace_root,
-            workspace_id=ws.workspace_id,
+            workspace_root=ws_root,
+            workspace_id=ws_id,
             attempt_no=attempt_no,
             previous_failure=previous_failure,
         )
         patch_dict = patch.model_dump(mode="json")
         self.store.save_patch(job["job_id"], patch_dict)
+        kind_label = "Advisory Blue-Team patch" if patch.advisory_only else "Blue-Team patch"
         self.store.append_event(
             make_event(
                 job_id=job["job_id"],
                 stage="BLUE_TEAM",
-                level="INFO" if patch.status == "PROPOSED" else "WARNING",
+                level="INFO" if (patch.status == "PROPOSED" or patch.advisory_only) else "WARNING",
                 finding_id=finding_id,
-                message=f"Blue-Team patch {patch.patch_id} generated (status={patch.status}).",
+                message=f"{kind_label} {patch.patch_id} generated (status={patch.status}).",
             )
         )
         return patch_dict
@@ -560,6 +575,11 @@ class JobService:
         project = self.store.get_project(job["project_id"]) if job else None
         if finding is None or job is None or project is None:
             raise KeyError("Associated finding/job/project missing.")
+        if patch_dict.get("advisory_only") or project["source_type"] == "website_url":
+            raise ValueError(
+                "Advisory patches for black-box Website URL scans cannot be auto-applied; "
+                "apply the recommended diff manually in your source repository."
+            )
 
         ws_source = self.repo_root if project["source_type"] == "local_lab" else Path(project["original_snapshot"])
         ws = self._get_or_create_workspace(

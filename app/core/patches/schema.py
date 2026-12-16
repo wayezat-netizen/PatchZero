@@ -34,6 +34,7 @@ class Patch(BaseModel):
     assumptions: list[str] = Field(default_factory=list)
     confidence: Literal["HIGH", "MEDIUM", "LOW"] = "MEDIUM"
     changed_files: list[str] = Field(default_factory=list)
+    advisory_only: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 

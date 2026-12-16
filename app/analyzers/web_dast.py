@@ -145,6 +145,42 @@ class WebDastReport:
     active_mode: bool
     duration_ms: int
     stopped_reason: str | None = None
+    error_guidance: str | None = None
+
+
+def format_dast_http_error(exc: requests.RequestException, target_url: str) -> tuple[str, str]:
+    """Return a clear error summary and actionable fix guidance for common DAST HTTP/TLS failures."""
+    parsed = urlparse(target_url)
+    host = parsed.hostname or target_url
+    scheme = (parsed.scheme or "http").lower()
+
+    if isinstance(exc, requests.exceptions.SSLError):
+        http_alt = f"http://{parsed.netloc}{parsed.path or '/'}" if parsed.netloc else "http://<host>"
+        return (
+            f"Target HTTP error: SSLError — TLS/SSL certificate verification failed for '{target_url}'.",
+            f"This HTTPS site has an untrusted, expired, or mismatched SSL certificate (or does not support HTTPS). "
+            f"Try scanning '{http_alt}' if the site serves HTTP, fix the server's TLS certificate, or test with the local lab at http://127.0.0.1:5001.",
+        )
+    if isinstance(exc, (requests.exceptions.ConnectTimeout, requests.exceptions.ReadTimeout, requests.exceptions.Timeout)):
+        return (
+            f"Target HTTP error: {type(exc).__name__} — '{host}' did not respond within the request timeout.",
+            "The target site may be offline, overloaded, or blocked by a firewall/ISP. "
+            "Confirm the URL loads in your browser, or test locally with http://127.0.0.1:5001 (`python -m app.target_lab.app`).",
+        )
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return (
+            f"Target HTTP error: ConnectionError — could not establish a connection to '{host}'.",
+            "Check the URL spelling and your network/DNS access. If scanning the local Target Lab (127.0.0.1:5001), ensure `python -m app.target_lab.app` is running.",
+        )
+    if isinstance(exc, requests.exceptions.TooManyRedirects):
+        return (
+            f"Target HTTP error: TooManyRedirects — '{target_url}' entered a redirect loop.",
+            "Point Target URL directly to the final landing path (e.g. /login or /index) instead of a redirecting root URL.",
+        )
+    return (
+        f"Target HTTP error: {type(exc).__name__} — request to '{target_url}' failed.",
+        "Verify the URL is reachable and returns a normal HTTP response in your browser.",
+    )
 
 
 class WebDastScanner:
@@ -178,6 +214,7 @@ class WebDastScanner:
         findings: list[Finding] = []
         seen_finding_keys: set[tuple[str, str]] = set()
         stopped_reason: str | None = None
+        error_guidance: str | None = None
 
         def _add_finding(
             *,
@@ -247,13 +284,17 @@ class WebDastScanner:
             try:
                 status, headers, body, set_cookies = client.get(cur_url)
             except requests.RequestException as exc:
-                stopped_reason = f"Target HTTP error: {type(exc).__name__}"
+                stopped_reason, error_guidance = format_dast_http_error(exc, cur_url)
                 break
 
             visited.append(cur_url)
             if status == 429:
                 stopped_reason = "Rate limit (HTTP 429) received; stopping assessment."
+                error_guidance = "The target server is rate-limiting automated requests. Wait a minute before re-scanning, or run in passive-only mode."
                 break
+            if status >= 500 and len(visited) == 1:
+                stopped_reason = f"Target returned HTTP {status} (Server Error / Unavailable) on entry URL."
+                error_guidance = "The target server is temporarily returning 5xx errors and could not serve pages to crawl. Retry later or scan a healthy/local target (http://127.0.0.1:5001)."
 
             lower_headers = {k.lower(): v for k, v in headers.items()}
 
@@ -480,4 +521,5 @@ class WebDastScanner:
             active_mode=active_mode,
             duration_ms=duration_ms,
             stopped_reason=stopped_reason,
+            error_guidance=error_guidance,
         )

@@ -130,6 +130,48 @@ def _severity_badge(sev: str) -> str:
     return f"[{s}]"
 
 
+def _infer_legacy_error_guidance(err: str) -> str:
+    low = err.lower()
+    if "sslerror" in low or "certificate" in low:
+        return (
+            "This HTTPS target failed TLS/SSL certificate verification. "
+            "Try changing `https://` to `http://` if the site serves plain HTTP (e.g. `http://demo.testfire.net`), "
+            "fix the server's TLS certificate, or test locally against `http://127.0.0.1:5001`."
+        )
+    if "timeout" in low:
+        return (
+            "The target server did not respond in time (slow, overloaded, or blocked). "
+            "Verify it opens in your browser, increase the timeout in **2. Scan Configuration**, "
+            "or use the local Target Lab (`http://127.0.0.1:5001`)."
+        )
+    if "connectionerror" in low:
+        return (
+            "Could not connect to the target host. Check the URL spelling and network access, "
+            "or start the local Target Lab (`python -m app.target_lab.app`) for `http://127.0.0.1:5001`."
+        )
+    return ""
+
+
+def _render_analyzer_notices(job: dict) -> None:
+    """Display user-friendly error and remediation guidance when an analyzer or target URL fails."""
+    for run in job.get("analyzer_runs_json") or []:
+        if not isinstance(run, dict):
+            continue
+        err = run.get("error")
+        if not err:
+            continue
+        guidance = run.get("error_guidance") or _infer_legacy_error_guidance(str(err))
+        analyzer_name = run.get("analyzer", "analyzer")
+        is_failed = run.get("status") == "FAILED" or run.get("exit_code") not in (None, 0)
+        msg = f"**{analyzer_name} notice:** {err}"
+        if guidance:
+            msg += f"\n\n**How to fix:** {guidance}"
+        if is_failed:
+            st.error(msg)
+        else:
+            st.warning(msg)
+
+
 def _active_job() -> dict | None:
     jid = st.session_state.active_job_id
     if jid:
@@ -278,6 +320,10 @@ if selected_screen == SCREENS[0]:
         st.warning("URL-only scans are black-box assessments and cannot inspect server-side source code.")
         url_name = st.text_input("Target Name", value="Authorized URL Target", key="url_name")
         target_url = st.text_input("Target URL (e.g., http://127.0.0.1:5001)", key="target_url")
+        st.caption(
+            "Tip: Use `http://` for plain-HTTP test sites (e.g. `http://127.0.0.1:5001` or `http://demo.testfire.net`). "
+            "`https://` targets require a valid, trusted SSL/TLS certificate."
+        )
         url_lab = st.checkbox("Target is local PatchZero lab (127.0.0.1 / localhost)", value=True)
         url_auth = st.checkbox("I confirm explicit written authorization to assess this target", value=False)
         url_active = st.checkbox("Enable bounded non-destructive active checks (XSS/Redirect probes)", value=False)
@@ -451,6 +497,8 @@ elif selected_screen == SCREENS[2]:
         if job.get("error_message"):
             st.error(f"Job Error ({job.get('error_code')}): {job['error_message']}")
 
+        _render_analyzer_notices(job)
+
         if job.get("analyzer_runs_json"):
             st.subheader("Analyzer Runs")
             st.table(job["analyzer_runs_json"])
@@ -497,6 +545,8 @@ elif selected_screen == SCREENS[3]:
             st.table(cov_rows)
             st.caption(job["coverage_json"].get("note", ""))
 
+        _render_analyzer_notices(job)
+
         f1, f2, f3 = st.columns(3)
         sev_filter = f1.selectbox("Filter Severity", ["ALL", "CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"])
         status_filter = f2.selectbox(
@@ -522,7 +572,10 @@ elif selected_screen == SCREENS[3]:
 
         st.subheader(f"Findings ({len(filtered)} shown / {len(findings)} total)")
         if not filtered:
-            st.info("No findings match the current filters.")
+            if not findings:
+                st.info("No vulnerabilities were recorded for this scan.")
+            else:
+                st.info("No findings match the current filters.")
             if not findings and job.get("workspace_root") and Path(job["workspace_root"]).is_dir():
                 st.success("All scanned findings in the patched workspace are resolved!")
                 if st.button("🚀 Go to 6. Patch Review to Download / Push to GitHub", type="primary"):
@@ -618,8 +671,14 @@ elif selected_screen == SCREENS[4]:
         if a3.button("🩹 Generate Patch"):
             try:
                 patch = job_service.propose_patch(fid)
-                level = "success" if patch["status"] == "PROPOSED" else "warning"
-                _set_flash(level, f"Patch `{patch['patch_id']}` generated (status={patch['status']}).")
+                if patch.get("advisory_only"):
+                    _set_flash(
+                        "info",
+                        f"Advisory patch `{patch['patch_id']}` generated! Review and apply the recommended diff in your codebase.",
+                    )
+                else:
+                    level = "success" if patch["status"] == "PROPOSED" else "warning"
+                    _set_flash(level, f"Patch `{patch['patch_id']}` generated (status={patch['status']}).")
                 st.session_state._pending_screen = SCREENS[5]
                 st.session_state._pz_scroll_top = True
                 st.rerun()
@@ -645,16 +704,36 @@ elif selected_screen == SCREENS[5]:
         st.info("No patch proposals yet. Run `ASSISTED_FIX` or click **Generate Patch** in Finding Detail.")
     else:
         for p in reversed(patches):
-            is_active_patch = p["status"] in {"PROPOSED", "APPLIED", "VERIFIED"}
-            with st.expander(f"Patch {p['patch_id']} — Status: {p['status']} (Attempt #{p['attempt_no']})", expanded=is_active_patch):
+            is_advisory = bool(p.get("advisory_only"))
+            is_active_patch = p["status"] in {"PROPOSED", "APPLIED", "VERIFIED"} or (is_advisory and p["status"] != "REJECTED")
+            badge_label = "ADVISORY (Remediation Guide)" if is_advisory else p["status"]
+            with st.expander(f"Patch {p['patch_id']} — Status: {badge_label} (Attempt #{p['attempt_no']})", expanded=is_active_patch):
+                if is_advisory:
+                    st.info(
+                        "Black-box Website URL scan: PatchZero has no access to the remote site's source files, "
+                        "so it cannot edit specific files. Apply this Before/After fix guide in whichever route, template, or server config serves the endpoint below."
+                    )
+                    linked_finding = store.get_finding(p["finding_id"]) or {}
+                    f_loc = linked_finding.get("location") or {}
+                    ep_method = f_loc.get("method") or "GET"
+                    ep_url = f_loc.get("url") or "Target URL"
+                    ep_param = f_loc.get("parameter")
+                    ep_display = f"`{ep_method} {ep_url}`" + (f" (parameter: `{ep_param}`)" if ep_param else "")
+                    st.markdown(f"**Target Endpoint:** {ep_display}")
+                    st.markdown("**Scope:** `Remote URL endpoint (no local source files)`")
                 st.markdown(f"**Rationale:** {p.get('rationale')}")
                 if p.get("expected_security_property"):
                     st.markdown(f"**Expected Security Property:** {p.get('expected_security_property')}")
-                st.markdown(f"**Changed Files:** `{', '.join(p.get('changed_files') or [])}`")
+                if p.get("assumptions"):
+                    st.markdown("**Implementation Notes / Assumptions:** " + "; ".join(str(a) for a in p["assumptions"]))
+                if not is_advisory:
+                    st.markdown(f"**Changed Files:** `{', '.join(p.get('changed_files') or [])}`")
+                else:
+                    st.markdown("**Recommended Fix / Betterment Pattern:**")
                 st.code(p.get("unified_diff") or "(No diff generated)", language="diff")
 
-                can_apply = p["status"] in {"PROPOSED", "ROLLED_BACK"} and bool(p.get("unified_diff"))
-                can_verify = p["status"] == "APPLIED"
+                can_apply = (not is_advisory) and p["status"] in {"PROPOSED", "ROLLED_BACK"} and bool(p.get("unified_diff"))
+                can_verify = (not is_advisory) and p["status"] == "APPLIED"
                 can_reject = p["status"] not in {"REJECTED", "ROLLED_BACK"}
 
                 c1, c2, c3, c4, c5 = st.columns(5)
@@ -701,9 +780,9 @@ elif selected_screen == SCREENS[5]:
                     except Exception as exc:
                         st.error(f"Rollback/Reject failed: {exc}")
                 c5.download_button(
-                    "Download .diff",
+                    "Download Fix Guide" if is_advisory else "Download .diff",
                     data=p.get("unified_diff") or "",
-                    file_name=f"{p['patch_id']}.diff",
+                    file_name=f"{p['patch_id']}-guide.txt" if is_advisory else f"{p['patch_id']}.diff",
                     mime="text/plain",
                     key=f"dl_{p['patch_id']}",
                 )
@@ -718,12 +797,17 @@ elif selected_screen == SCREENS[5]:
                             except Exception as exc:
                                 st.warning(f"Could not read {rel_f}: {exc}")
 
-    if job and job.get("workspace_root") and Path(job["workspace_root"]).is_dir():
+    proj = _active_project()
+    if (
+        job
+        and proj
+        and proj.get("source_type") != "website_url"
+        and job.get("workspace_root")
+        and Path(job["workspace_root"]).is_dir()
+    ):
         st.divider()
         st.subheader("Workspace Actions (Re-Scan, Export & GitHub Push)")
         from app.core.patches.workspace import compute_tree_checksums
-
-        proj = _active_project()
         ws_has_changes = True
         if proj and Path(proj["original_snapshot"]).is_dir():
             ws_has_changes = compute_tree_checksums(Path(job["workspace_root"])) != compute_tree_checksums(Path(proj["original_snapshot"]))
