@@ -575,13 +575,18 @@ def _try_general_deterministic_patch(
 
     # 18. Outdated Python dependency pins in requirements*.txt (CWE-1104)
     if Path(rel_path).name.lower().startswith("requirements") and ("CWE-1104" in cwe_set or "outdated" in low_title or "flask" in low_title):
+        from app.analyzers.builtin_rules import _KNOWN_PYPI_FLOORS
         pkg_match = re.search(
             r"outdated\s+python\s+package\s+([A-Za-z0-9_.-]+)\s*\([^<]*<\s*([0-9]+(?:\.[0-9]+)*)\)",
             title,
             re.IGNORECASE,
         )
         if pkg_match:
-            pkg_name, min_ver = pkg_match.groups()
+            pkg_name, title_ver = pkg_match.groups()
+            floor_entry = _KNOWN_PYPI_FLOORS.get(pkg_name.lower())
+            def _vtuple(v: str) -> tuple[int, ...]:
+                return tuple(int(p) for p in v.split(".") if p.isdigit())
+            min_ver = floor_entry[1] if (floor_entry and _vtuple(floor_entry[1]) >= _vtuple(title_ver)) else title_ver
             pkg_re = re.compile(
                 rf"^([ \t]*{re.escape(pkg_name)}(?:\[[a-z0-9_,.-]+\])?[ \t]*(?:==|>=)[ \t]*)([0-9][0-9a-zA-Z._-]*)([ \t]*(?:#.*)?)$",
                 re.IGNORECASE | re.MULTILINE,
