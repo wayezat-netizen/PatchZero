@@ -8,6 +8,7 @@ import time
 
 from app.analyzers.base import AnalyzerAdapter, ScanConfig
 from app.analyzers.bandit_adapter import BanditAdapter
+from app.analyzers.builtin_rules import PatchZeroRuleAdapter
 from app.analyzers.semgrep.adapter import AnalyzerError, SemgrepAdapter
 from app.core.findings.schema import Finding, normalize_findings
 from app.core.profiler.project_profiler import EXTENSION_LANGUAGES, ProjectProfile
@@ -42,7 +43,7 @@ class AnalysisReport:
 
 class AnalyzerOrchestrator:
     def __init__(self, adapters: list[AnalyzerAdapter] | None = None) -> None:
-        self.adapters = adapters or [SemgrepAdapter(), BanditAdapter()]
+        self.adapters = adapters or [SemgrepAdapter(), BanditAdapter(), PatchZeroRuleAdapter()]
 
     def scan(self, workspace: Path, profile: ProjectProfile, *, project_id: str = "local", job_id: str = "local", timeout_seconds: int = 60) -> AnalysisReport:
         root = workspace.resolve()
@@ -50,7 +51,7 @@ class AnalyzerOrchestrator:
         runs: list[AnalyzerRun] = []
         for adapter in self.adapters:
             relevant = _relevant_languages(adapter, profile.languages)
-            if not relevant:
+            if not relevant and adapter.name != "patchzero-builtin":
                 runs.append(AnalyzerRun(adapter.name, "SKIPPED", None, 0, error="No eligible source files for this analyzer"))
                 continue
             health = adapter.health_check()
@@ -64,10 +65,29 @@ class AnalyzerOrchestrator:
                 runs.append(AnalyzerRun(adapter.name, "COMPLETED", health.version, round((time.monotonic() - started) * 1000), exit_code=getattr(adapter, "last_exit_code", 0)))
             except AnalyzerError as exc:
                 runs.append(AnalyzerRun(adapter.name, "FAILED", health.version, round((time.monotonic() - started) * 1000), error_code=exc.code, error=str(exc)))
+        deduped_raw = _drop_redundant_builtin(raw)
         return AnalysisReport(
-            profile=profile.to_dict(), findings=normalize_findings(raw, project_id=project_id, job_id=job_id, profile=profile),
+            profile=profile.to_dict(), findings=normalize_findings(deduped_raw, project_id=project_id, job_id=job_id, profile=profile),
             analyzer_runs=runs, coverage=build_coverage(profile, self.adapters, runs),
         )
+
+
+def _drop_redundant_builtin(raw_findings: list) -> list:
+    external_keys: set[tuple[str | None, int | None, str]] = set()
+    for item in raw_findings:
+        if item.analyzer != "patchzero-builtin":
+            for cwe in (item.cwe_ids or [""]):
+                external_keys.add((item.path, item.start_line, str(cwe).upper()))
+    if not external_keys:
+        return raw_findings
+    filtered = []
+    for item in raw_findings:
+        if item.analyzer == "patchzero-builtin":
+            cwes = [str(c).upper() for c in (item.cwe_ids or [""])]
+            if any((item.path, item.start_line, cwe) in external_keys for cwe in cwes):
+                continue
+        filtered.append(item)
+    return filtered
 
 
 def _relevant_languages(adapter: AnalyzerAdapter, languages: dict[str, int]) -> dict[str, int]:
