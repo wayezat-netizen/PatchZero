@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: patchzero-engine
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PATCHZERO_HUB_API_KEY
+        sync: false
